@@ -1,0 +1,136 @@
+{
+  "schemaVersion": 2,
+  "name": "Generated: myservices.npstaging.net",
+  "baseUrl": "https://myservices.npstaging.net",
+  "setupSteps": [],
+  "tests": [
+    {
+      "id": "t-smoke-1ce3b6",
+      "name": "Raising a Job",
+      "steps": [
+        {
+          "id": "s-1dd36ca5",
+          "kind": "action",
+          "type": "navigate",
+          "params": {
+            "url": "https://myservices.npstaging.net/safedig?accessToken=eyJraWQiOiJPR05HbjdpUEl0VjVlWFNDelUwOGlrNnRKVnp2bDlHakE5ckJHR1ZjRXFZPSIsImFsZyI6IlJTMjU2In0.eyJzdWIiOiI2NmYyYzIyNC0xMGExLTcwZDMtZjIwNC1kYWNlZDhiMTViMTMiLCJpc3MiOiJodHRwczovL2NvZ25pdG8taWRwLmV1LXdlc3QtMi5hbWF6b25hd3MuY29tL2V1LXdlc3QtMl9JNVd6VXA3NFciLCJjbGllbnRfaWQiOiIxbmhvdWdnbGEwNmhqdmhoNzl2cm05cDZoMyIsIm9yaWdpbl9qdGkiOiI4ZTg4NmI3Zi1hYjY2LTQxZTAtOWU3MS0xNjRjMDdkMDI5YjgiLCJldmVudF9pZCI6IjJkNDAyMDZmLTliZGQtNDAwNS1iNWNlLTRlODk2NWY3NGI5ZiIsInRva2VuX3VzZSI6ImFjY2VzcyIsInNjb3BlIjoiYXdzLmNvZ25pdG8uc2lnbmluLnVzZXIuYWRtaW4iLCJhdXRoX3RpbWUiOjE3ODU5Mjk1MjYsImV4cCI6MTc4NTkzNjcyNiwiaWF0IjoxNzg1OTI5NTI2LCJqdGkiOiJmZjgyNmIzYS05M2EzLTQ5ZWQtYTllYS0zN2NlYTNmNzY4YmMiLCJ1c2VybmFtZSI6IjY2ZjJjMjI0LTEwYTEtNzBkMy1mMjA0LWRhY2VkOGIxNWIxMyJ9.fu5ERwdrvYFue2B6lN-iOX5t6_AYfS4zlz73EG2taMDvFeOZTrGyCFCK_QCXLRgT744eKKqUF8pIootbF3K37Imwooy5UVHjb9tAxlDFBQwrQZaHhtIXcFDLzF-ng_kETZJjjvYhLYFe1ayUoBAUJcbLZA2otxgipbhPT5JSdFl3XN-62eAl6ZL3grt5jBzVcqhnwd1NxmtrdB9nZ3octYp6CPKZRvRIk5E7S1XHsB_ibYD9CTC_ROfsP1f3_wmweJMGR5O02rKhWPlVkb1Ax3wV480_hFs0WMoDOxcwXrqsS_Gt7aASHszc_lOoVGiGzEzDpwV_ENMC6mUrBL6xAw&email=tamal.mondal@northernpowergrid.com&name=null"
+          }
+        },
+        {
+          "id": "5255a75c-f464-45b5-8878-c99f2645d4e4",
+          "kind": "assertion",
+          "type": "assertVisible",
+          "params": {
+            "selector": "h2:has-text(\"Safedig Record\")"
+          }
+        },
+        {
+          "id": "87739166-f36c-4c8f-8a70-946a67dd7fb5",
+          "kind": "action",
+          "type": "click",
+          "params": {
+            "selector": "span:has-text(\"Start New Application\")"
+          }
+        },
+        {
+          "id": "09b8ca72-659c-4b77-a79f-353b19e6a1e3",
+          "kind": "action",
+          "type": "click",
+          "params": {
+            "selector": "mat-icon:has-text(\"close\")"
+          }
+        },
+        {
+          "id": "ee6405fe-ca13-4370-83ca-3b185a433cfd",
+          "kind": "action",
+          "type": "click",
+          "params": {
+            "selector": "span:has-text(\"I acknowledge that I have read and understood the terms and conditions\"):has-text(\"I acknowledge that I have read and understood the terms and conditions\")"
+          }
+        },
+        {
+          "id": "d5a9fd00-cfa5-4338-ab29-7baaaea9502c",
+          "kind": "action",
+          "type": "click",
+          "params": {
+            "selector": "button:has-text(\" Next \")"
+          }
+        },
+        {
+          "id": "ac22c013-c83c-4b5b-83f6-834b6244239f",
+          "kind": "action",
+          "type": "fill",
+          "params": {
+            "selector": "input[name=\"customerReference\"]",
+            "value": "test"
+          }
+        },
+        {
+          "id": "9934d303-bb81-48fc-91fa-654c7e691ee9",
+          "kind": "action",
+          "type": "fill",
+          "params": {
+            "selector": "input[id=\"mat-input-0\"]",
+            "value": "02/08/2026"
+          }
+        },
+        {
+          "id": "184062e4-e39e-4258-84bc-ef33b250d974",
+          "kind": "action",
+          "type": "fill",
+          "params": {
+            "selector": "input[id=\"mat-input-1\"]",
+            "value": "04/08/2026"
+          }
+        },
+        {
+          "id": "81148dca-cc00-47a4-888c-a28c2ea911d8",
+          "kind": "action",
+          "type": "select",
+          "params": {
+            "selector": "select[name=\"workingFor\"]",
+            "value": "2"
+          }
+        },
+        {
+          "id": "9dfea443-0c4e-4a84-99e7-21fb483da45d",
+          "kind": "action",
+          "type": "select",
+          "params": {
+            "selector": "select[name=\"mainActivity\"]",
+            "value": "13"
+          }
+        },
+        {
+          "id": "4afdeb9c-0f6e-4ffc-a613-ae7bc96c6e81",
+          "kind": "action",
+          "type": "select",
+          "params": {
+            "selector": "select[name=\"workPlace\"]",
+            "value": "17"
+          }
+        },
+        {
+          "id": "3fa72a33-f7c8-4186-8756-f3c3dfc9c7c8",
+          "kind": "action",
+          "type": "click",
+          "params": {
+            "selector": "button:has-text(\" Next \")"
+          }
+        },
+        {
+          "id": "274ca1ea-139d-4d69-a5f4-c617042413f9",
+          "kind": "assertion",
+          "type": "assertVisible",
+          "params": {
+            "selector": "h4:has-text(\"Contact Details \")"
+          }
+        }
+      ]
+    }
+  ],
+  "setupMode": "each",
+  "slowMo": 3000,
+  "trace": "off",
+  "video": "on"
+}

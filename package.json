@@ -1,0 +1,15 @@
+{
+  "name": "playtest",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Local end-to-end functional testing tool: author test cases, run them in Playwright, watch results live.",
+  "scripts": {
+    "install:all": "npm install && npm --prefix backend install && npm --prefix frontend install && npx --prefix backend playwright install chromium",
+    "dev": "concurrently -n backend,frontend -c blue,magenta \"npm --prefix backend run start:dev\" \"npm --prefix frontend run start\"",
+    "dev:backend": "npm --prefix backend run start:dev",
+    "dev:frontend": "npm --prefix frontend run start"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}
