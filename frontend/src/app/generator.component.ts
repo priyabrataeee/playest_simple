@@ -3,6 +3,15 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
 import type { TestSuite } from '@shared/types';
+
+interface GenerateReport {
+  pagesScanned: string[];
+  generated: number;
+  kept: number;
+  verified: boolean;
+  dropped: { name: string; reason: string }[];
+  notes: string[];
+}
 import { StateService } from './state.service';
 
 import { API } from './api.config';
@@ -15,9 +24,11 @@ import { API } from './api.config';
     <div class="card">
       <h2>Generate a suite from a URL</h2>
       <p class="hint" style="margin-top: 0;">
-        Paste a URL — the backend opens the page in Chromium, inspects the real DOM,
-        and produces a scaffold TestSuite. Every selector comes from an element it
-        actually saw (no fabrication). Edit the result in the Dashboard.
+        Paste a URL — the backend opens it in Chromium, follows same-origin links,
+        reads the real DOM of each page, and writes test cases for page content,
+        navigation, links, buttons, accessibility basics and forms. Every selector
+        comes from an element it actually saw, and each generated test is run once
+        so only passing tests are kept. Edit the result in the Dashboard.
       </p>
 
       <label>Base URL</label>
@@ -25,6 +36,25 @@ import { API } from './api.config';
              [ngModel]="url()" (ngModelChange)="url.set($event); error.set(null)"
              (keydown.enter)="generate()"
              [disabled]="loading()"/>
+
+      <div class="row" style="margin-top: 12px; align-items: center; gap: 16px; flex-wrap: wrap;">
+        <label style="margin: 0;">Pages to scan
+          <select [ngModel]="maxPages()" (ngModelChange)="maxPages.set(+$event)" [disabled]="loading()" style="width: auto; margin-left: 6px;">
+            <option *ngFor="let n of [1, 3, 5, 10, 15]" [ngValue]="n">{{ n }}</option>
+          </select>
+        </label>
+        <label style="margin: 0;">
+          <input type="checkbox" [ngModel]="verify()" (ngModelChange)="verify.set($event)" [disabled]="loading()"/>
+          Verify tests (drop any that fail)
+        </label>
+        <label style="margin: 0;">
+          <input type="checkbox" [ngModel]="includeSubmit()" (ngModelChange)="includeSubmit.set($event)" [disabled]="loading()"/>
+          Include form-submit tests
+        </label>
+      </div>
+      <div *ngIf="includeSubmit()" class="hint" style="color: #fbbf24; margin-top: 6px;">
+        ⚠ Submit tests send real form data to the target, once while generating and again on every run. Use only on systems where that is safe.
+      </div>
 
       <div class="row" style="margin-top: 12px;">
         <button (click)="generate()" [disabled]="!canGenerate()">
@@ -51,6 +81,21 @@ import { API } from './api.config';
           {{ totalSteps() }} step{{ totalSteps() === 1 ? '' : 's' }} · {{ suite()!.baseUrl }}
         </span>
       </h2>
+
+      <div *ngIf="report() as r" class="hint" style="margin-bottom: 10px;">
+        Scanned {{ r.pagesScanned.length }} page{{ r.pagesScanned.length === 1 ? '' : 's' }}
+        ({{ r.pagesScanned.join(', ') }}).
+        <ng-container *ngIf="r.verified">Verified: kept {{ r.kept }} of {{ r.generated }} generated tests.</ng-container>
+        <ng-container *ngIf="!r.verified">Not verified — {{ r.generated }} tests generated; some may fail.</ng-container>
+        <details *ngIf="r.dropped.length" style="margin-top: 6px;">
+          <summary>{{ r.dropped.length }} test{{ r.dropped.length === 1 ? '' : 's' }} dropped (failed verification)</summary>
+          <ul style="margin: 4px 0 0 20px;"><li *ngFor="let d of r.dropped"><strong>{{ d.name }}</strong> — {{ d.reason }}</li></ul>
+        </details>
+        <details *ngIf="r.notes.length" style="margin-top: 6px;">
+          <summary>{{ r.notes.length }} note{{ r.notes.length === 1 ? '' : 's' }}</summary>
+          <ul style="margin: 4px 0 0 20px;"><li *ngFor="let n of r.notes">{{ n }}</li></ul>
+        </details>
+      </div>
 
       <div class="hint" style="margin-bottom: 6px;">Test cases</div>
       <ul style="margin: 0 0 12px 20px; color: var(--text); font-size: 13px;">
@@ -85,6 +130,10 @@ export class GeneratorComponent {
   error = signal<string | null>(null);
   suite = signal<TestSuite | null>(null);
   copied = signal(false);
+  report = signal<GenerateReport | null>(null);
+  maxPages = signal(5);
+  verify = signal(true);
+  includeSubmit = signal(false);
 
   totalSteps = computed(() => (this.suite()?.tests.reduce((n, t) => n + t.steps.length, 0)) ?? 0);
   prettyJson = computed(() => this.suite() ? JSON.stringify(this.suite(), null, 2) : '');
@@ -100,13 +149,19 @@ export class GeneratorComponent {
     this.loading.set(true);
     this.error.set(null);
     this.suite.set(null);
+    this.report.set(null);
     this.copied.set(false);
 
     try {
       const res = await fetch(`${API}/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: this.url().trim() }),
+        body: JSON.stringify({
+          url: this.url().trim(),
+          maxPages: this.maxPages(),
+          verify: this.verify(),
+          includeSubmit: this.includeSubmit(),
+        }),
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
@@ -114,8 +169,9 @@ export class GeneratorComponent {
         this.error.set(`Backend refused: ${Array.isArray(detail) ? detail.join('; ') : detail}`);
         return;
       }
-      const suite = (await res.json()) as TestSuite;
-      this.suite.set(suite);
+      const result = (await res.json()) as { suite: TestSuite; report: GenerateReport };
+      this.suite.set(result.suite);
+      this.report.set(result.report);
     } catch (err: any) {
       this.error.set(`Cannot reach backend at ${API}: ${err?.message || err}`);
     } finally {

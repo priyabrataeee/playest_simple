@@ -71,6 +71,22 @@ npm start       # runs the compiled backend on 127.0.0.1:3000
 5. **Download Report** builds a self-contained HTML report (with embedded failure screenshots, capped at 20 MB by default) and a JSON export entirely in the browser.
 6. **Export Suite** / **Import Suite** save and load the authored suite as JSON — the only persistence.
 
+### Suite generator
+
+The **Generator** page writes a starter suite from a URL. It is deterministic (no AI, nothing invented): it opens the page in Chromium, follows same-origin links, reads each page's real DOM and builds test cases from what it saw.
+
+Per page it can generate tests for: page load and URL, key headings and text, structure and accessibility basics (`lang`, image `alt`, single `h1`, viewport meta), clicking internal links, external/download/mail link targets, key buttons, and forms (all fields present, valid sample data accepted, empty submit blocked when fields are required).
+
+Options: **pages to scan** (1–15), **verify** (default on — each test is run once and dropped if it fails, with the reason shown), and **include form-submit tests** (off by default).
+
+Safety notes:
+- Links that look like logout, delete, checkout or unsubscribe are never opened or clicked.
+- By default nothing is submitted. Submit tests send real data to the target, once during generation and on every run, so enable them only where that is safe.
+- Password fields use `{{env.PASSWORD}}`; the generator adds a placeholder value to the suite's `envVars` that you should replace.
+- Pages behind a login are not reachable; add login steps as shared setup after generating.
+
+`POST /api/generate` takes `{ url, maxPages?, verify?, includeSubmit?, timeoutMs? }` and returns `{ suite, report }`.
+
 ### Advanced config (per suite)
 
 The suite JSON can carry any of:
@@ -113,6 +129,7 @@ The status bar's **remaining** count is computed from the initial planned step t
 - `GET  /api/runs/:id/stream` — SSE (`run-started`, `test-started`, `step-started`, `step-result`, `test-finished`, `run-done`, `error`).
 - `GET  /api/runs/:id/artifacts/:name` — download a trace.zip / video.webm from a past run.
 - `POST /api/runs/:id/stop` — cancel an in-flight run.
+- `POST /api/generate` — scan a URL and return `{ suite, report }` (see Suite generator).
 - `GET  /api/healthz` — liveness (uptime, pid).
 
 ## Learn more

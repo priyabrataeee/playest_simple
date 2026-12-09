@@ -1,328 +1,215 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { chromium } from 'playwright';
-import { v4 as uuid } from 'uuid';
-import type { TestCase, TestStep, TestSuite } from '@shared/types';
+import { chromium, Browser, Page } from 'playwright';
+import type { TestSuite } from '@shared/types';
+import { getHandler, substituteEnv, StepExecContext } from '../runs/executor';
+import { autoScrollAll, PageInventory, scanPage } from './inventory';
+import { BLOCKED_LINK, BuildContext, buildPageTests, GeneratedTest, mkStep, Uniq } from './builders';
 
 /**
- * Deterministic TestSuite generator. Opens the target URL in headless Chromium,
- * inventories the real DOM, and emits a scaffold suite the user can refine. No
- * LLM in the loop, so no fabrication: every selector we emit is one we verified
- * matches exactly one element on the page at scan time.
+ * Deterministic suite generator — no LLM, so nothing is invented.
+ *
+ *  1. Crawl: open the start URL and follow same-origin links (breadth first,
+ *     capped by maxPages). Links that look like logout/delete/buy are never
+ *     opened.
+ *  2. Scan: read each page's real DOM (headings, links, forms, buttons ...).
+ *  3. Build: turn what was seen into test cases. Every selector is checked to
+ *     match exactly one element.
+ *  4. Verify: run each generated test once in a fresh browser context and drop
+ *     any that does not pass, so the suite you get is green on arrival.
  */
 
-interface InventoryHeading { level: 1 | 2 | 3; text: string; id: string | null; testId: string | null; }
-interface InventoryLink    { text: string; href: string; hrefAbs: string; target: string | null; sameOrigin: boolean; isMailto: boolean; isDownload: boolean; testId: string | null; }
-interface InventoryInput   { tag: string; type: string; name: string | null; id: string | null; testId: string | null; }
-interface InventorySubmit  { selector: string; label: string; }
-interface Inventory {
-  origin: string;
-  finalUrl: string;
-  pathAndSearch: string;   // the path+query the user actually inspected — used verbatim in every navigate step so tests hit the same page we scanned, not the origin root
-  title: string;
-  headings: InventoryHeading[];
-  links: InventoryLink[];
-  inputs: InventoryInput[];
-  submits: InventorySubmit[];
+export interface GenerateOptions {
+  timeoutMs?: number;
+  /** Pages to crawl (1–15). Default 5. */
+  maxPages?: number;
+  /** Also generate tests that really submit forms. Default false. */
+  includeSubmit?: boolean;
+  /** Run every generated test once and drop failures. Default true. */
+  verify?: boolean;
 }
 
-const DOWNLOAD_EXT = /\.(zip|pdf|png|jpg|jpeg|gif|svg|webp|webm|mp4|mp3|wav|doc|docx|xls|xlsx|csv|tar|gz|7z)(\?.*)?$/i;
+export interface GenerateReport {
+  pagesScanned: string[];
+  generated: number;
+  kept: number;
+  verified: boolean;
+  dropped: { name: string; reason: string }[];
+  notes: string[];
+}
+
+export interface GenerateResult { suite: TestSuite; report: GenerateReport; }
+
+const DOWNLOAD_EXT = /\.(zip|pdf|png|jpg|jpeg|gif|svg|webp|webm|mp4|mp3|wav|doc|docx|xls|xlsx|csv|tar|gz|7z|xml|json|txt|ico|css|js)$/i;
+const TOTAL_BUDGET_MS = 180_000;
+const VERIFY_STEP_TIMEOUT_MS = 8_000;
+const MAX_LINK_TESTS_PER_PAGE = 3;
 
 @Injectable()
 export class GenerateService {
   private readonly logger = new Logger('GenerateService');
 
-  async generate(url: string, timeoutMs = 20_000): Promise<TestSuite> {
+  async generate(url: string, opts: GenerateOptions = {}): Promise<GenerateResult> {
+    const timeoutMs = opts.timeoutMs ?? 20_000;
+    const maxPages = Math.max(1, Math.min(15, opts.maxPages ?? 5));
+    const includeSubmit = opts.includeSubmit ?? false;
+    const verify = opts.verify ?? true;
+    const deadline = Date.now() + TOTAL_BUDGET_MS;
+
+    const ctxBuild: BuildContext = { envVars: {}, notes: [] };
+    const generated: GeneratedTest[] = [];
+    const scanned: string[] = [];
+    let origin = '';
+
     const browser = await chromium.launch({ headless: true });
     try {
-      const ctx = await browser.newContext();
-      const page = await ctx.newPage();
+      // ── Crawl + scan + build ───────────────────────────────────────────
+      const bctx = await browser.newContext();
+      const page = await bctx.newPage();
       page.setDefaultTimeout(timeoutMs);
       page.setDefaultNavigationTimeout(timeoutMs);
 
-      await page.goto(url, { timeout: timeoutMs });
-      await page.waitForLoadState('domcontentloaded', { timeout: timeoutMs }).catch(() => {});
-      // Best-effort wait for AJAX-loaded content to settle.
-      await page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => {});
+      const queue: string[] = [url];
+      const seen = new Set<string>();
+      while (queue.length && scanned.length < maxPages && Date.now() < deadline) {
+        const next = queue.shift()!;
+        const key = pageKey(next);
+        if (seen.has(key)) continue;
+        seen.add(key);
 
-      // Auto-scroll the whole page so any lazily-rendered content
-      // (IntersectionObserver, virtualized lists, images with loading="lazy")
-      // gets attached to the DOM before we inventory it. Then return to the
-      // top so subsequent uniqueness checks see the page fresh.
-      await this.autoScrollAll(page).catch(() => {});
-
-      const inv = await this.inventory(page);
-
-      // Selector chooser: pick a selector we've verified matches exactly one
-      // element on the page. Order: data-testid → id → semantic fallback.
-      const uniq = async (candidate: string): Promise<string | null> => {
         try {
-          const n = await page.locator(candidate).count();
-          return n === 1 ? candidate : null;
-        } catch { return null; }
-      };
-
-      // ── Build tests ───────────────────────────────────────────────────────
-      const tests: TestCase[] = [];
-
-      // (1) Smoke — page reachable + main heading visible
-      const firstH1 = inv.headings.find(h => h.level === 1) ?? inv.headings.find(h => h.level === 2);
-      if (firstH1) {
-        const sel = await this.selectorForHeading(page, firstH1, uniq);
-        if (sel) {
-          tests.push(this.mkTest('smoke', 'Homepage loads + primary heading visible', [
-            this.mkStep('action',    'navigate',      { url: inv.pathAndSearch }),
-            this.mkStep('assertion', 'assertVisible', { selector: sel }),
-          ]));
+          await page.goto(next, { timeout: timeoutMs });
+          await page.waitForLoadState('networkidle', { timeout: 4_000 }).catch(() => {});
+          await autoScrollAll(page).catch(() => {});
+        } catch (err: any) {
+          if (scanned.length === 0) throw err;           // the start URL itself must load
+          ctxBuild.notes.push(`Could not open ${next}: ${String(err?.message || err).split('\n')[0]}`);
+          continue;
         }
+
+        const inv = await scanPage(page);
+        if (!origin) origin = inv.origin;
+        if (inv.origin !== origin) continue;              // redirected off-site
+        const finalKey = pageKey(inv.finalUrl);
+        if (finalKey !== key) { if (seen.has(finalKey)) continue; seen.add(finalKey); }
+        scanned.push(inv.pathAndSearch);
+
+        const uniq: Uniq = async (candidate) => {
+          try { return (await page.locator(candidate).count()) === 1 ? candidate : null; }
+          catch { return null; }
+        };
+        generated.push(...await buildPageTests(inv, uniq, { includeSubmit, maxLinkTests: MAX_LINK_TESTS_PER_PAGE }, ctxBuild));
+
+        for (const link of crawlTargets(inv)) if (!seen.has(pageKey(link))) queue.push(link);
+      }
+      await bctx.close();
+
+      if (generated.length === 0) {
+        generated.push({
+          page: '/', test: {
+            id: `t-smoke-${Date.now().toString(36)}`, name: 'Page reachable',
+            steps: [mkStep('action', 'navigate', { url: scanned[0] ?? '/' }), mkStep('assertion', 'assertVisible', { selector: 'body' })],
+          },
+        });
       }
 
-      // (2) Content verification — assert several distinctive headings
-      const contentTargets: { sel: string; text: string }[] = [];
-      for (const h of inv.headings) {
-        if (contentTargets.length >= 6) break;
-        const sel = await this.selectorForHeading(page, h, uniq);
-        if (sel && !contentTargets.find(c => c.sel === sel)) {
-          contentTargets.push({ sel, text: h.text });
-        }
-      }
-      if (contentTargets.length >= 2) {
-        const steps: TestStep[] = [this.mkStep('action', 'navigate', { url: inv.pathAndSearch })];
-        for (const c of contentTargets) {
-          steps.push(this.mkStep('assertion', 'assertText', { selector: c.sel, expected: c.text.slice(0, 80) }));
-        }
-        tests.push(this.mkTest('content', 'Distinctive page content is present', steps));
-      }
-
-      // (3) Same-origin link → navigate + assertUrl. Must NOT open in a new
-      //     tab: assertUrl checks the current page, but a target="_blank" link
-      //     leaves the current URL unchanged (see Rule Six in the prompt).
-      const sameOriginLink = inv.links.find(l =>
-        l.sameOrigin && !l.isDownload && !l.isMailto && l.target !== '_blank'
-        && l.href !== '/' && l.href !== '' && l.href !== '#',
-      );
-      if (sameOriginLink) {
-        const sel = await this.selectorForLink(page, sameOriginLink, uniq);
-        if (sel) {
-          const pathBit = this.pickUrlAssertionBit(sameOriginLink.href);
-          if (pathBit) {
-            tests.push(this.mkTest('same-origin-nav', `Follow "${trim(sameOriginLink.text, 40)}" and land on the target page`, [
-              this.mkStep('action',    'navigate',  { url: inv.pathAndSearch }),
-              this.mkStep('action',    'click',     { selector: sel }),
-              this.mkStep('assertion', 'assertUrl', { expected: pathBit, mode: 'contains' }),
-            ]));
+      // ── Verify ────────────────────────────────────────────────────────
+      const dropped: GenerateReport['dropped'] = [];
+      let kept = generated;
+      if (verify) {
+        kept = [];
+        for (const g of generated) {
+          if (Date.now() > deadline) {
+            kept.push(g);
+            ctxBuild.notes.push(`Time budget reached: "${g.test.name}" was included without verification.`);
+            continue;
           }
+          const failure = await this.verifyOne(browser, origin, g, ctxBuild.envVars, timeoutMs);
+          if (failure) dropped.push({ name: g.test.name, reason: failure });
+          else kept.push(g);
+        }
+        if (kept.length === 0) {
+          ctxBuild.notes.push('Every generated test failed verification; falling back to a basic smoke test.');
+          kept = [{ page: '/', test: { id: `t-smoke-${Date.now().toString(36)}`, name: 'Page reachable', steps: [mkStep('action', 'navigate', { url: scanned[0] ?? '/' }), mkStep('assertion', 'assertVisible', { selector: 'body' })] } }];
         }
       }
 
-      // (4) External / new-tab / download links → assert href attribute
-      // (URL never changes on the current tab, per Rule Six of the prompt).
-      // assertAttribute is an EXACT match, so we assert the full href value
-      // as it appears in the DOM — not a substring.
-      const external = inv.links.find(l =>
-        (!l.sameOrigin || l.target === '_blank' || l.isDownload || l.isMailto)
-        && l.href !== '' && l.href !== '#'
-      );
-      if (external) {
-        const sel = await this.selectorForLink(page, external, uniq);
-        if (sel) {
-          tests.push(this.mkTest('external-link', `Link to "${trim(external.text || external.href, 40)}" points to expected destination`, [
-            this.mkStep('action',    'navigate',        { url: inv.pathAndSearch }),
-            this.mkStep('assertion', 'assertAttribute', { selector: sel, attribute: 'href', expected: external.href }),
-          ]));
-        }
-      }
-
-      // (5) Form presence — the first identified submit button is visible
-      const submit = inv.submits[0];
-      if (submit) {
-        const sel = await uniq(submit.selector);
-        if (sel) {
-          tests.push(this.mkTest('form-presence', `Form is on the page (submit "${trim(submit.label, 30)}" visible)`, [
-            this.mkStep('action',    'navigate',      { url: inv.pathAndSearch }),
-            this.mkStep('assertion', 'assertVisible', { selector: sel }),
-          ]));
-        }
-      }
-
-      // Fallback if the site was so bare we produced nothing — at least a smoke
-      // test on <body> so the user has a starting point.
-      if (tests.length === 0) {
-        tests.push(this.mkTest('smoke', 'Page reachable', [
-          this.mkStep('action',    'navigate',      { url: inv.pathAndSearch }),
-          this.mkStep('assertion', 'assertVisible', { selector: 'body' }),
-        ]));
-      }
-
-      const host = safeHost(inv.finalUrl);
       const suite: TestSuite = {
         schemaVersion: 2,
-        name: `Generated: ${host}`,
-        baseUrl: inv.origin,
+        name: `Generated: ${safeHost(origin)}`,
+        baseUrl: origin,
         setupSteps: [],
-        tests,
+        tests: kept.map((g) => g.test),
+        ...(Object.keys(ctxBuild.envVars).length ? { envVars: ctxBuild.envVars } : {}),
       };
-      return suite;
+      return {
+        suite,
+        report: { pagesScanned: scanned, generated: generated.length, kept: kept.length, verified: verify, dropped, notes: ctxBuild.notes },
+      };
     } finally {
       try { await browser.close(); } catch {}
     }
   }
 
-  // ── DOM inventory (all evaluated inside the page) ─────────────────────────
-  private async inventory(page: any): Promise<Inventory> {
-    const parsed = new URL(page.url());
-    const origin = parsed.origin;
-    const finalUrl = page.url();
-    // Path + query — no origin, no hash. This is what every generated
-    // navigate step uses, so the runner lands on the exact page we scanned.
-    const pathAndSearch = (parsed.pathname || '/') + (parsed.search || '');
-    const title = await page.title().catch(() => '');
-
-    const headings: InventoryHeading[] = await page.$$eval(
-      'h1, h2, h3',
-      (els: any[]) => els
-        .filter(e => (e.offsetParent !== null) || (e.getClientRects().length > 0))
-        .map(e => ({
-          level: parseInt(e.tagName.slice(1), 10) as 1 | 2 | 3,
-          text: (e.textContent || '').replace(/\s+/g, ' ').trim(),
-          id: e.id || null,
-          testId: e.getAttribute('data-testid') || e.getAttribute('data-test') || e.getAttribute('data-qa') || null,
-        }))
-        .filter(h => h.text.length > 2 && h.text.length < 200),
-    );
-
-    const links: InventoryLink[] = await page.$$eval(
-      'a[href]',
-      (els: any[], org: string) => els.map(a => {
-        const href = a.getAttribute('href') || '';
-        let hrefAbs = href;
-        let sameOrigin = false;
-        try {
-          const u = new URL(href, org);
-          hrefAbs = u.toString();
-          sameOrigin = u.origin === org;
-        } catch { /* mailto:, tel:, javascript: */ }
-        const target = a.getAttribute('target');
-        const isMailto = href.startsWith('mailto:') || href.startsWith('tel:');
-        const isDownload = a.hasAttribute('download') || /\.(zip|pdf|png|jpg|jpeg|gif|svg|webp|webm|mp4|mp3|wav|doc|docx|xls|xlsx|csv|tar|gz|7z)(\?.*)?$/i.test(href.split('#')[0].split('?')[0]);
-        return {
-          text: (a.textContent || '').replace(/\s+/g, ' ').trim(),
-          href, hrefAbs,
-          target: target || null,
-          sameOrigin,
-          isMailto,
-          isDownload,
-          testId: a.getAttribute('data-testid') || a.getAttribute('data-test') || a.getAttribute('data-qa') || null,
-        };
-      }).filter((l: any) => l.href !== '' && !l.href.startsWith('javascript:')),
-      origin,
-    );
-
-    const inputs: InventoryInput[] = await page.$$eval(
-      'input, textarea, select',
-      (els: any[]) => els.map((e: any) => ({
-        tag: e.tagName.toLowerCase(),
-        type: e.type || (e.tagName.toLowerCase() === 'textarea' ? 'textarea' : 'select'),
-        name: e.getAttribute('name'),
-        id: e.getAttribute('id'),
-        testId: e.getAttribute('data-testid') || e.getAttribute('data-test') || e.getAttribute('data-qa'),
-      })),
-    );
-
-    // Submits: <input type=submit>, <button type=submit>, or <button> with no type inside a form.
-    const submits: InventorySubmit[] = await page.$$eval(
-      'input[type=submit], button[type=submit], form button:not([type])',
-      (els: any[]) => els.map((e: any) => {
-        const testId = e.getAttribute('data-testid') || e.getAttribute('data-test') || e.getAttribute('data-qa');
-        let selector = '';
-        if (testId) selector = `[data-testid="${testId}"]`;
-        else if (e.id) selector = `#${(globalThis as any).CSS.escape(e.id)}`;
-        else if (e.getAttribute('name')) selector = `${e.tagName.toLowerCase()}[name="${e.getAttribute('name')}"]`;
-        else if (e.tagName === 'INPUT') selector = 'input[type="submit"]';
-        else selector = 'button[type="submit"]';
-        const label = (e.value || e.textContent || 'Submit').trim().slice(0, 80);
-        return { selector, label };
-      }),
-    );
-
-    return { origin, finalUrl, pathAndSearch, title, headings, links, inputs, submits };
-  }
-
-  // Scroll from the current position to the bottom of the page in ~800px
-  // chunks, pausing briefly at each to let IntersectionObserver callbacks and
-  // lazy image loaders fire, then return to the top. Total budget capped so
-  // absurdly-long pages don't stall generation forever.
-  private async autoScrollAll(page: any): Promise<void> {
-    const startedAt = Date.now();
-    const MAX_MS = 8_000;
-    let lastHeight = -1;
-    for (let i = 0; i < 40; i++) {
-      if (Date.now() - startedAt > MAX_MS) break;
-      const height: number = await page.evaluate(() => {
-        const w = (globalThis as any).window;
-        const d = (globalThis as any).document;
-        w.scrollBy(0, 800);
-        return d.documentElement.scrollHeight;
-      });
-      await page.waitForTimeout(120);
-      if (height === lastHeight) {
-        const atBottom: boolean = await page.evaluate(() => {
-          const w = (globalThis as any).window;
-          const d = (globalThis as any).document;
-          return (w.scrollY + w.innerHeight) >= (d.documentElement.scrollHeight - 5);
-        });
-        if (atBottom) break;
-      }
-      lastHeight = height;
-    }
-    await page.evaluate(() => (globalThis as any).window.scrollTo(0, 0));
-    await page.waitForTimeout(100);
-  }
-
-  // ── Selector pickers ──────────────────────────────────────────────────────
-  private async selectorForHeading(page: any, h: InventoryHeading, uniq: (s: string) => Promise<string | null>) {
-    if (h.testId)    { const s = await uniq(`[data-testid="${cssStr(h.testId)}"]`); if (s) return s; }
-    if (h.id)        { const s = await uniq(`#${cssIdent(h.id)}`); if (s) return s; }
-    const tag = `h${h.level}`;
-    const byText = await uniq(`${tag}:has-text(${playwrightText(h.text)})`);
-    if (byText) return byText;
-    return null;
-  }
-
-  private async selectorForLink(page: any, l: InventoryLink, uniq: (s: string) => Promise<string | null>) {
-    if (l.testId)              { const s = await uniq(`[data-testid="${cssStr(l.testId)}"]`); if (s) return s; }
-    if (l.href)                { const s = await uniq(`a[href="${cssStr(l.href)}"]`);           if (s) return s; }
-    if (l.text)                { const s = await uniq(`a:has-text(${playwrightText(l.text)})`); if (s) return s; }
-    return null;
-  }
-
-  // ── Assertion helpers ─────────────────────────────────────────────────────
-  private pickUrlAssertionBit(href: string): string | null {
-    // Strip fragment and query, prefer a distinctive path segment.
+  /** Runs one test in a fresh context. Returns a failure reason, or null if it passed. */
+  private async verifyOne(
+    browser: Browser, origin: string, g: GeneratedTest, envVars: Record<string, string>, timeoutMs: number,
+  ): Promise<string | null> {
+    const ctx = await browser.newContext();
     try {
-      const u = new URL(href, 'http://x/');
-      const path = u.pathname;
-      if (path && path !== '/' && path.length > 1) return path.split('#')[0].split('?')[0];
-    } catch {}
-    if (href.startsWith('/') && href !== '/') return href.split('#')[0].split('?')[0];
-    return null;
-  }
+      const page = await ctx.newPage();
+      page.setDefaultTimeout(VERIFY_STEP_TIMEOUT_MS);
+      page.setDefaultNavigationTimeout(timeoutMs);
+      let current: Page = page;
+      let scope: any = page;
+      const pageStack: Page[] = [];
+      const exec: StepExecContext = {
+        baseUrl: origin, timeoutMs: VERIFY_STEP_TIMEOUT_MS, page: current, scope,
+        setScope: (s) => { scope = s; exec.scope = s; },
+        setPage: (p) => { current = p; exec.page = p; },
+        pageStack, isStopped: () => false,
+      };
+      for (const step of g.test.steps) {
+        const handler = getHandler(step.type);
+        if (!handler) return `unknown step type ${step.type}`;
+        try { await handler(substituteEnv(step, envVars), exec); }
+        catch (err: any) {
+          return `step "${step.type}" failed: ${String(err?.message || err).split('\n')[0].slice(0, 200)}`;
+        }
+      }
 
-  private mkStep(kind: 'action' | 'assertion', type: string, params: Record<string, any>): TestStep {
-    return { id: `s-${uuid().slice(0, 8)}`, kind, type: type as any, params };
-  }
-  private mkTest(id: string, name: string, steps: TestStep[]): TestCase {
-    return { id: `t-${id}-${uuid().slice(0, 6)}`, name, steps };
+      if (g.probe === 'submit-outcome') {
+        const before = new URL(`${origin}${g.page}`).pathname;
+        await page.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => {});
+        await page.waitForTimeout(1_000);
+        const after = new URL(page.url()).pathname;
+        if (after === before) return 'submit outcome could not be observed (URL did not change), so no reliable assertion exists';
+        g.test.steps.push(mkStep('assertion', 'assertUrl', { expected: after, mode: 'contains' }));
+      }
+      return null;
+    } finally {
+      try { await ctx.close(); } catch {}
+    }
   }
 }
 
-// ── Escapers ────────────────────────────────────────────────────────────────
-function cssStr(s: string): string { return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"'); }
-function cssIdent(s: string): string { return s.replace(/([^\w-])/g, '\\$1'); }
-// Playwright text= body: use double-quoted for exact match if short, but we
-// really want contains, so pass unquoted trimmed to :has-text().
-function playwrightText(s: string): string {
-  const trimmed = s.trim().slice(0, 80).replace(/"/g, '\\"');
-  return `"${trimmed}"`;
+// ── helpers ─────────────────────────────────────────────────────────────────
+function pageKey(u: string): string {
+  try { const p = new URL(u); return p.origin + p.pathname.replace(/\/+$/, '') + p.search; }
+  catch { return u; }
 }
-function trim(s: string, n: number): string { return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+
+function crawlTargets(inv: PageInventory): string[] {
+  const out: string[] = [];
+  for (const l of inv.links) {
+    if (!l.sameOrigin || l.isMailto || l.isDownload) continue;
+    let u: URL;
+    try { u = new URL(l.hrefAbs); } catch { continue; }
+    if (u.pathname === '/' && !u.search) { out.push(u.origin + '/'); continue; }
+    if (DOWNLOAD_EXT.test(u.pathname) || BLOCKED_LINK.test(u.pathname) || BLOCKED_LINK.test(l.text)) continue;
+    u.hash = '';
+    out.push(u.toString());
+  }
+  return out;
+}
+
 function safeHost(u: string): string { try { return new URL(u).host; } catch { return 'target'; } }
