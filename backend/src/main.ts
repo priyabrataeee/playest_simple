@@ -27,6 +27,13 @@ async function bootstrap() {
   // the API must never be reachable from the LAN. Override with HOST=0.0.0.0
   // if you know what you're doing.
   const host = process.env.HOST || '127.0.0.1';
+  const loopback = ['127.0.0.1', '::1', 'localhost'].includes(host);
+  if (!loopback && process.env.PLAYTEST_ALLOW_REMOTE !== '1') {
+    throw new Error(
+      `Refusing to bind to non-loopback HOST "${host}": the API is unauthenticated and can read/write local files. ` +
+      `Set PLAYTEST_ALLOW_REMOTE=1 to override.`,
+    );
+  }
   await app.listen(port, host);
   logger.log(`Playtest backend listening on http://${host}:${port} (health: /api/healthz)`);
 }

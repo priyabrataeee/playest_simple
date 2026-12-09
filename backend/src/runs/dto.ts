@@ -143,7 +143,7 @@ const PARAM_RULES: Record<StepType, ParamRule> = {
   check:             { required: ['selector'] },
   press:             { required: ['key'] },
   hover:             { required: ['selector'] },
-  waitFor:           { required: ['selector'] },
+  waitFor:           { required: ['selector'], enums: { state: ['attached', 'visible', 'hidden', 'detached'] } },
   waitMs:            { required: ['ms'], numeric: ['ms'] },
   switchFrame:       { required: ['selector'] },
   switchToMainFrame: { required: [] },
@@ -182,7 +182,7 @@ function validateParamsForStep(
   }
   for (const [key, allowed] of Object.entries(rule.enums ?? {})) {
     const v = step.params?.[key];
-    if (v == null) continue;
+    if (v == null || v === '') continue; // optional enum left blank in the UI
     if (!allowed.includes(String(v))) {
       issues.push({ path: `${path}.params.${key}`, message: `params.${key} must be one of [${allowed.join(', ')}] (got "${v}")` });
     }

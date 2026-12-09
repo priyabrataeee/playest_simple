@@ -34,6 +34,7 @@ import { StateService } from './state.service';
                 <select *ngIf="field.options"
                         [ngModel]="editing.params[field.name] ?? ''"
                         (ngModelChange)="patch(editing.id, field.name, $event)">
+                  <option *ngIf="!field.required" value="">(default)</option>
                   <option *ngFor="let o of field.options" [value]="o">{{ o }}</option>
                 </select>
                 <input *ngIf="!field.options && field.kind === 'text'"

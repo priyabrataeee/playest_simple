@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { ReplaySubject } from 'rxjs';
 import { v4 as uuid } from 'uuid';
 import { chromium, firefox, webkit, Browser, BrowserContext, Page, LaunchOptions, BrowserContextOptions } from 'playwright';
@@ -43,12 +43,17 @@ interface RunRecord {
   summary?: RunSummary;
   results: StepResult[];       // full accumulated results, populated as events emit
   artifacts: RunArtifact[];    // trace/video files written during the run
+  storageState?: any;          // captured by setupMode 'once'
+  contexts: Set<BrowserContext>; // open contexts, closed immediately on stop
+  screenshotBytes: number;     // running total of embedded screenshot data
 }
 
 const DEFAULT_STEP_TIMEOUT_MS = 10_000;
 const RUN_RETENTION_MS = 60 * 60 * 1000;
 const MAX_RETAINED_RUNS = 20;
 const MAX_CONCURRENT_RUNS = 3;
+/** Cap on base64 screenshot data kept in memory per run. Beyond this, further failures are reported without an image. */
+const MAX_SCREENSHOT_BYTES_PER_RUN = 50 * 1024 * 1024;
 
 const SETUP_TEST_ID    = '__setup__';
 const SETUP_TEST_NAME  = 'Setup (once)';
@@ -62,11 +67,34 @@ const ARTIFACT_ROOT = path.join(os.tmpdir(), 'playtest-artifacts');
 interface RunTotals { passed: number; failed: number; skipped: number; retriedTests: number; }
 
 @Injectable()
-export class RunsService {
+export class RunsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger('RunsService');
   private readonly runs = new Map<string, RunRecord>();
   private activeRuns = 0;
-  private readonly runQueue: Array<() => void> = [];
+  private readonly runQueue: Array<{ rec: RunRecord; dispatch: () => void }> = [];
+
+  // Artifacts only matter while their run record exists, so anything left in
+  // the artifact root at boot/shutdown is stale.
+  onModuleInit() { this.removeDir(ARTIFACT_ROOT); }
+  onModuleDestroy() {
+    for (const r of this.runs.values()) this.closeContexts(r);
+    this.removeDir(ARTIFACT_ROOT);
+  }
+
+  private removeDir(dir: string) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); }
+    catch (err: any) { this.logger.warn(`Could not remove ${dir}: ${err?.message || err}`); }
+  }
+
+  private closeContexts(rec: RunRecord) {
+    for (const c of rec.contexts) c.close().catch(() => {});
+    rec.contexts.clear();
+  }
+
+  private dropRun(id: string) {
+    this.runs.delete(id);
+    this.removeDir(path.join(ARTIFACT_ROOT, id));
+  }
 
   startRun(suite: TestSuite, opts?: { timeoutMs?: number }): string {
     this.gcRuns();
@@ -80,10 +108,12 @@ export class RunsService {
       startedAt: Date.now(),
       results: [],
       artifacts: [],
+      contexts: new Set(),
+      screenshotBytes: 0,
     };
     this.runs.set(runId, record);
 
-    this.enqueueRun(async () => {
+    this.enqueueRun(record, async () => {
       try {
         await this.executeRun(record, opts?.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS);
       } catch (err: any) {
@@ -96,23 +126,37 @@ export class RunsService {
     return runId;
   }
 
-  private enqueueRun(fn: () => Promise<void>) {
+  private enqueueRun(rec: RunRecord, fn: () => Promise<void>) {
     const dispatch = () => {
       this.activeRuns++;
       fn().finally(() => {
         this.activeRuns--;
         const next = this.runQueue.shift();
-        if (next) next();
+        if (next) next.dispatch();
       });
     };
     if (this.activeRuns < MAX_CONCURRENT_RUNS) dispatch();
-    else this.runQueue.push(dispatch);
+    else this.runQueue.push({ rec, dispatch });
   }
 
   stopRun(runId: string): boolean {
     const rec = this.runs.get(runId);
     if (!rec) return false;
     rec.stopRequested = true;
+    // Still waiting for a slot: finish it now instead of launching a browser later.
+    const qi = this.runQueue.findIndex((q) => q.rec === rec);
+    if (qi >= 0) {
+      this.runQueue.splice(qi, 1);
+      this.emit<RunStartedEvent>(rec, 'run-started', {
+        runId: rec.id, suiteName: rec.suite.name, totalTests: rec.suite.tests.length, totalSteps: 0,
+        startedAt: new Date(rec.startedAt).toISOString(), concurrency: 1, browser: rec.suite.browser ?? 'chromium',
+      });
+      this.finishRun(rec, { passed: 0, failed: 0, skipped: 0, totalSteps: 0, totalTests: rec.suite.tests.length, durationMs: Date.now() - rec.startedAt, retriedTests: 0 });
+      return true;
+    }
+    // In flight: closing the contexts makes any running step reject immediately
+    // instead of waiting out its timeout.
+    this.closeContexts(rec);
     return true;
   }
 
@@ -124,8 +168,18 @@ export class RunsService {
 
   private emit<T = any>(rec: RunRecord, event: RunEvent['event'], data: T) {
     if (event === 'step-result') {
+      const r = data as unknown as StepResult;
+      if (r.screenshot) {
+        // Results and the replay buffer share this object, so trimming here bounds both.
+        if (rec.screenshotBytes + r.screenshot.length > MAX_SCREENSHOT_BYTES_PER_RUN) {
+          r.screenshot = undefined;
+          r.error = `${r.error ?? ''}\n[screenshot omitted: per-run screenshot memory cap reached]`.trim();
+        } else {
+          rec.screenshotBytes += r.screenshot.length;
+        }
+      }
       // Keep an in-memory copy so /api/runs/:id/results can rebuild it later.
-      rec.results.push(data as unknown as StepResult);
+      rec.results.push(r);
     }
     rec.subject.next({ event, data });
   }
@@ -178,6 +232,7 @@ export class RunsService {
     rec.finished = true;
     rec.finishedAt = Date.now();
     rec.summary = summary;
+    rec.contexts.clear();
     this.emit(rec, 'run-done', { runId: rec.id, summary } as RunDoneEvent);
     rec.subject.complete();
   }
@@ -187,14 +242,14 @@ export class RunsService {
     const finished: RunRecord[] = [];
     for (const [id, r] of this.runs) {
       if (!r.finished || r.finishedAt == null) continue;
-      if (now - r.finishedAt > RUN_RETENTION_MS) this.runs.delete(id);
+      if (now - r.finishedAt > RUN_RETENTION_MS) this.dropRun(id);
       else finished.push(r);
     }
     if (finished.length > MAX_RETAINED_RUNS) {
       finished
         .sort((a, b) => (a.finishedAt! - b.finishedAt!))
         .slice(0, finished.length - MAX_RETAINED_RUNS)
-        .forEach((r) => this.runs.delete(r.id));
+        .forEach((r) => this.dropRun(r.id));
     }
   }
 
@@ -247,7 +302,7 @@ export class RunsService {
     try {
       // ── beforeAll hook ────────────────────────────────────────────────
       if (suite.beforeAllSteps?.length) {
-        const ok = await this.runHook(browser, rec, suite, timeoutMs, envVars, BEFORE_ALL_ID, BEFORE_ALL_NAME, suite.beforeAllSteps, totals);
+        const ok = await this.runStandalone(browser, rec, suite, timeoutMs, envVars, BEFORE_ALL_ID, BEFORE_ALL_NAME, suite.beforeAllSteps!, totals);
         if (!ok) {
           this.skipEverythingRemaining(rec, suite, totals);
           this.finishRun(rec, { ...totals, totalSteps, totalTests, durationMs: Date.now() - rec.startedAt });
@@ -258,7 +313,7 @@ export class RunsService {
 
       // ── setupMode: 'once' ─────────────────────────────────────────────
       if (setupMode === 'once' && suite.setupSteps.length > 0) {
-        const setupOk = await this.runSetupOnce(browser, rec, suite, timeoutMs, envVars, totals);
+        const setupOk = await this.runStandalone(browser, rec, suite, timeoutMs, envVars, SETUP_TEST_ID, SETUP_TEST_NAME, suite.setupSteps, totals, true);
         if (!setupOk) {
           for (const test of suite.tests) {
             this.emit<TestStartedEvent>(rec, 'test-started', { testId: test.id, name: test.name });
@@ -266,13 +321,13 @@ export class RunsService {
               totals.skipped++;
               this.emit<StepResult>(rec, 'step-result', { testId: test.id, stepId: step.id, status: 'skipped', durationMs: 0, step, testName: test.name });
             }
-            this.emit<TestFinishedEvent>(rec, 'test-finished', { testId: test.id, status: 'failed' });
+            this.emit<TestFinishedEvent>(rec, 'test-finished', { testId: test.id, status: 'skipped' });
           }
           this.finishRun(rec, { ...totals, totalSteps, totalTests, durationMs: Date.now() - rec.startedAt });
           try { await browser.close(); } catch {}
           return;
         }
-        sharedStorageState = (rec as any).__storageState;
+        sharedStorageState = rec.storageState;
       }
 
       // ── Per-test loop with configurable concurrency ─────────────────────
@@ -292,7 +347,7 @@ export class RunsService {
 
       // ── afterAll hook ─────────────────────────────────────────────────
       if (suite.afterAllSteps?.length) {
-        await this.runHook(browser, rec, suite, timeoutMs, envVars, AFTER_ALL_ID, AFTER_ALL_NAME, suite.afterAllSteps, totals);
+        await this.runStandalone(browser, rec, suite, timeoutMs, envVars, AFTER_ALL_ID, AFTER_ALL_NAME, suite.afterAllSteps!, totals);
       }
     } finally {
       try { await browser.close(); } catch {}
@@ -303,13 +358,20 @@ export class RunsService {
 
   // ── Hooks / setup once ───────────────────────────────────────────────────
 
-  private async runHook(
+  /**
+   * Runs a standalone list of steps (beforeAll / afterAll hook, or the one-time
+   * setup) in its own fresh context, stopping at the first failure. Returns
+   * whether every step passed. With `captureStorage`, the resulting
+   * storageState is saved on the run record for later tests to reuse.
+   */
+  private async runStandalone(
     browser: Browser, rec: RunRecord, suite: TestSuite, timeoutMs: number,
     envVars: Record<string, string>,
     testId: string, testName: string, steps: TestStep[], totals: RunTotals,
+    captureStorage = false,
   ): Promise<boolean> {
     this.emit<TestStartedEvent>(rec, 'test-started', { testId, name: testName });
-    const { ctx, page } = await this.openContext(browser, timeoutMs, suite);
+    const { ctx, page } = await this.openContext(rec, browser, timeoutMs, suite);
     if (!ctx || !page) {
       for (const s of steps) {
         totals.skipped++;
@@ -332,7 +394,8 @@ export class RunsService {
         setScope: (s) => { scope = s; },
         setPage:  (p) => { currentPage = p; },
         pageStack,
-      }, currentPage);
+        isStopped: () => rec.stopRequested,
+      }, currentPage, rec);
       this.emit<StepResult>(rec, 'step-result', {
         testId, stepId: step.id, status: result.status,
         durationMs: result.durationMs, error: result.error, screenshot: result.screenshot,
@@ -340,59 +403,18 @@ export class RunsService {
         step: resolved, testName,
       });
       if (result.status === 'passed') totals.passed++;
-      else if (result.status === 'failed') { totals.failed++; ok = false; break; }
+      else if (result.status === 'skipped') { totals.skipped++; ok = false; break; }
+      else { totals.failed++; ok = false; break; }
     }
 
-    try { await ctx.close(); } catch {}
-    this.emit<TestFinishedEvent>(rec, 'test-finished', { testId, status: ok ? 'passed' : 'failed' });
-    return ok;
-  }
-
-  private async runSetupOnce(
-    browser: Browser, rec: RunRecord, suite: TestSuite, timeoutMs: number,
-    envVars: Record<string, string>, totals: RunTotals,
-  ): Promise<boolean> {
-    this.emit<TestStartedEvent>(rec, 'test-started', { testId: SETUP_TEST_ID, name: SETUP_TEST_NAME });
-    const { ctx, page } = await this.openContext(browser, timeoutMs, suite);
-    if (!ctx || !page) {
-      for (const s of suite.setupSteps) {
-        totals.skipped++;
-        this.emit<StepResult>(rec, 'step-result', { testId: SETUP_TEST_ID, stepId: s.id, status: 'skipped', durationMs: 0, step: s, testName: SETUP_TEST_NAME });
-      }
-      this.emit<TestFinishedEvent>(rec, 'test-finished', { testId: SETUP_TEST_ID, status: 'failed' });
-      return false;
-    }
-
-    let ok = true;
-    let scope: any = page;
-    let currentPage = page;
-    const pageStack: Page[] = [];
-    for (const step of suite.setupSteps) {
-      if (rec.stopRequested) { ok = false; break; }
-      this.emit<StepStartedEvent>(rec, 'step-started', { testId: SETUP_TEST_ID, stepId: step.id });
-      const resolved = substituteEnv(step, envVars);
-      const result = await this.runStep(resolved, {
-        baseUrl: suite.baseUrl, timeoutMs, page: currentPage, scope,
-        setScope: (s) => { scope = s; },
-        setPage:  (p) => { currentPage = p; },
-        pageStack,
-      }, currentPage);
-      this.emit<StepResult>(rec, 'step-result', {
-        testId: SETUP_TEST_ID, stepId: step.id, status: result.status,
-        durationMs: result.durationMs, error: result.error, screenshot: result.screenshot,
-        consoleMessages: result.consoleMessages, networkFailures: result.networkFailures,
-        step: resolved, testName: SETUP_TEST_NAME,
-      });
-      if (result.status === 'passed') totals.passed++;
-      else if (result.status === 'failed') { totals.failed++; ok = false; break; }
-    }
-
-    if (ok) {
-      try { (rec as any).__storageState = await ctx.storageState(); }
+    if (ok && captureStorage) {
+      try { rec.storageState = await ctx.storageState(); }
       catch (err: any) { this.logger.warn(`Could not capture storageState: ${err?.message || err}`); }
     }
     try { await ctx.close(); } catch {}
-    this.emit<TestFinishedEvent>(rec, 'test-finished', { testId: SETUP_TEST_ID, status: ok ? 'passed' : 'failed' });
+    this.emit<TestFinishedEvent>(rec, 'test-finished', {
+      testId, status: ok ? 'passed' : rec.stopRequested ? 'skipped' : 'failed',
+    });
     return ok;
   }
 
@@ -413,7 +435,7 @@ export class RunsService {
       if (passed) { finalPassed = true; break; }
       if (attempt < maxAttempts) totals.retriedTests++;
     }
-    this.emit<TestFinishedEvent>(rec, 'test-finished', { testId: test.id, status: finalPassed ? 'passed' : 'failed', attempts: attempt });
+    this.emit<TestFinishedEvent>(rec, 'test-finished', { testId: test.id, status: finalPassed ? 'passed' : rec.stopRequested ? 'skipped' : 'failed', attempts: attempt });
   }
 
   private async runTestOnce(
@@ -430,7 +452,7 @@ export class RunsService {
     const artifactDir = wantsVideo || wantsTrace ? path.join(ARTIFACT_ROOT, rec.id, test.id, `attempt-${attempt}`) : undefined;
     if (artifactDir) fs.mkdirSync(artifactDir, { recursive: true });
 
-    const { ctx, page } = await this.openContext(browser, timeoutMs, suite, {
+    const { ctx, page } = await this.openContext(rec, browser, timeoutMs, suite, {
       storageState,
       recordVideo: wantsVideo && artifactDir ? { dir: artifactDir } : undefined,
     });
@@ -494,7 +516,8 @@ export class RunsService {
           setScope: (s) => { scope = s; },
           setPage:  (p) => { currentPage = p; },
           pageStack,
-        }, currentPage);
+          isStopped: () => rec.stopRequested,
+        }, currentPage, rec);
         this.emit<StepResult>(rec, 'step-result', {
           testId: test.id, stepId: step.id, status: result.status,
           durationMs: result.durationMs, error: result.error, screenshot: result.screenshot,
@@ -503,6 +526,7 @@ export class RunsService {
           step: resolved, testName: test.name, attempt,
         });
         if (result.status === 'passed') totals.passed++;
+        else if (result.status === 'skipped') totals.skipped++;
         else if (result.status === 'failed') { totals.failed++; testFailed = true; }
       }
     };
@@ -546,13 +570,13 @@ export class RunsService {
       this.addArtifact(rec, { testId: test.id, testName: test.name, attempt, kind: 'video', absolutePath: videoPath, fileName });
     }
 
-    return !testFailed;
+    return !testFailed && !rec.stopRequested;
   }
 
   // ── Run one step with error handling + screenshot on failure ─────────────
   private async runStep(
-    step: TestStep, ctx: StepExecContext, page: Page,
-  ): Promise<{ status: 'passed' | 'failed'; durationMs: number; error?: string; screenshot?: string; consoleMessages?: CapturedConsoleMessage[]; networkFailures?: CapturedNetworkFailure[]; }> {
+    step: TestStep, ctx: StepExecContext, page: Page, rec: RunRecord,
+  ): Promise<{ status: 'passed' | 'failed' | 'skipped'; durationMs: number; error?: string; screenshot?: string; consoleMessages?: CapturedConsoleMessage[]; networkFailures?: CapturedNetworkFailure[]; }> {
     const handler = getHandler(step.type);
     const t0 = Date.now();
     if (!handler) return { status: 'failed', durationMs: 0, error: `Unknown step type "${step.type}"` };
@@ -560,6 +584,8 @@ export class RunsService {
       await handler(step, ctx);
       return { status: 'passed', durationMs: Date.now() - t0 };
     } catch (err: any) {
+      // A stop closes the contexts under the running step; that is not a test failure.
+      if (rec.stopRequested) return { status: 'skipped', durationMs: Date.now() - t0 };
       let screenshot: string | undefined;
       try {
         const buf = await page.screenshot({ fullPage: false, timeout: 5_000 });
@@ -570,7 +596,7 @@ export class RunsService {
   }
 
   private async openContext(
-    browser: Browser, timeoutMs: number, suite: TestSuite,
+    rec: RunRecord, browser: Browser, timeoutMs: number, suite: TestSuite,
     extra?: { storageState?: any; recordVideo?: { dir: string } },
   ): Promise<{ ctx?: BrowserContext; page?: Page }> {
     try {
@@ -593,6 +619,7 @@ export class RunsService {
       Object.keys(contextOpts).forEach((k) => (contextOpts as any)[k] === undefined && delete (contextOpts as any)[k]);
 
       const ctx = await browser.newContext(contextOpts);
+      rec.contexts.add(ctx);
       const page = await ctx.newPage();
       page.setDefaultTimeout(timeoutMs);
       page.setDefaultNavigationTimeout(timeoutMs);
@@ -617,7 +644,7 @@ export class RunsService {
       totals.skipped++;
       this.emit<StepResult>(rec, 'step-result', { testId: test.id, stepId: s.id, status: 'skipped', durationMs: 0, step: s, testName: test.name });
     }
-    this.emit<TestFinishedEvent>(rec, 'test-finished', { testId: test.id, status: 'failed' });
+    this.emit<TestFinishedEvent>(rec, 'test-finished', { testId: test.id, status: 'skipped' });
   }
 
   private skipEverythingRemaining(rec: RunRecord, suite: TestSuite, totals: RunTotals) {

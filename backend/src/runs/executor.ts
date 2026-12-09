@@ -16,6 +16,7 @@ export interface StepExecContext {
   setScope: (scope: Page | FrameLocator) => void;
   setPage: (page: Page) => void;           // switch the current page (popup)
   pageStack: Page[];                       // opener chain for closeTab
+  isStopped: () => boolean;                // true once the run was stopped
 }
 
 export type StepHandler = (step: TestStep, ctx: StepExecContext) => Promise<void>;
@@ -37,6 +38,8 @@ function req<T = any>(step: TestStep, name: string): T {
 function loc(ctx: StepExecContext, selector: string): Locator {
   return ctx.scope.locator(selector);
 }
+
+const MAX_WAIT_MS = 5 * 60_000;
 
 export const HANDLERS: Record<string, StepHandler> = {
   // ── Actions ────────────────────────────────────────────────────────────────
@@ -83,15 +86,25 @@ export const HANDLERS: Record<string, StepHandler> = {
   },
 
   waitFor: async (step, ctx) => {
+    // Default stays 'attached' so existing suites behave as before.
+    const state = String(step.params?.state || 'attached');
+    if (!['attached', 'visible', 'hidden', 'detached'].includes(state)) {
+      throw new Error(`waitFor: state must be one of attached, visible, hidden, detached (got "${state}")`);
+    }
     await loc(ctx, req<string>(step, 'selector')).waitFor({
-      state: 'attached', timeout: ctx.timeoutMs,
+      state: state as 'attached' | 'visible' | 'hidden' | 'detached', timeout: ctx.timeoutMs,
     });
   },
 
-  waitMs: async (step) => {
+  waitMs: async (step, ctx) => {
     const ms = Number(req(step, 'ms'));
     if (!Number.isFinite(ms) || ms < 0) throw new Error('waitMs: ms must be a non-negative number');
-    await new Promise((r) => setTimeout(r, ms));
+    if (ms > MAX_WAIT_MS) throw new Error(`waitMs: ms must be <= ${MAX_WAIT_MS}`);
+    // Sleep in slices so a stop request takes effect promptly.
+    const end = Date.now() + ms;
+    while (Date.now() < end && !ctx.isStopped()) {
+      await new Promise((r) => setTimeout(r, Math.min(100, end - Date.now())));
+    }
   },
 
   switchFrame: async (step, ctx) => {
@@ -168,7 +181,7 @@ export const HANDLERS: Record<string, StepHandler> = {
     const mode = (step.params?.mode === 'equals' ? 'equals' : 'contains') as 'equals' | 'contains';
     const deadline = Date.now() + ctx.timeoutMs;
     let last = ctx.page.url();
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !ctx.isStopped()) {
       last = ctx.page.url();
       if (mode === 'equals' ? last === expected : last.includes(expected)) return;
       await new Promise((r) => setTimeout(r, 100));

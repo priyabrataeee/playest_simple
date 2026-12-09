@@ -5,7 +5,7 @@ Local end-to-end functional testing tool. You author test cases in a browser das
 - **No database, no Docker, no cloud, no auth.** Suite state lives in the browser (Import/Export as JSON); the last ~20 runs are held in server memory with a 1-hour TTL.
 - Backend: NestJS + TypeScript + Playwright (Chromium by default; Firefox and WebKit optional).
 - Frontend: Angular + TypeScript (standalone components).
-- Backend binds to `127.0.0.1` — set `HOST=0.0.0.0` if you know what you're doing.
+- Backend binds to `127.0.0.1` only (see [Security model](#security-model)).
 
 ## Requirements
 
@@ -52,6 +52,15 @@ npm run dev
 - Frontend on <http://localhost:4200>
 
 Open <http://localhost:4200>.
+
+### Production-style build
+
+```bash
+npm run build   # compiles backend (backend/dist) and frontend (frontend/dist/playtest)
+npm start       # runs the compiled backend on 127.0.0.1:3000
+```
+
+`npm start` only serves the API. Serve `frontend/dist/playtest` with any static server on `http://localhost:4200` (the origin the backend's CORS allows). For day-to-day use, `npm run dev` is simpler.
 
 ## How it works
 
@@ -109,6 +118,18 @@ The status bar's **remaining** count is computed from the initial planned step t
 ## Learn more
 
 - **[Training guide](docs/training-guide.md)** — the hands-on walkthrough. Start here if you're new to Playtest or e2e testing generally. Covers selector strategy, real-app patterns (auth, iframes, popups, uploads), advanced features, recipes, and troubleshooting.
+
+## Security model
+
+Playtest has **no authentication**. Anyone who can reach the backend port can make the machine it runs on:
+
+- open any URL in a real browser (including `file://` URLs),
+- read local files via the `upload` step, and
+- write local files via the `download` step's `savePath`.
+
+That is why the backend binds to `127.0.0.1` and allows CORS only from `http://localhost:4200`. **Do not set `HOST=0.0.0.0`** (or otherwise expose the port) on a machine you care about. The backend refuses to start with a non-loopback `HOST` unless you also set `PLAYTEST_ALLOW_REMOTE=1`.
+
+`envVars` are stored in the suite JSON, echoed in run history and included in exports. They are **not** a secret store; do not commit exported suites that contain real credentials or tokens.
 
 ## Authorized testing only
 

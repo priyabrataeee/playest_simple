@@ -5,7 +5,7 @@ import { Router } from '@angular/router';
 import type { TestSuite } from '@shared/types';
 import { StateService } from './state.service';
 
-const API = 'http://127.0.0.1:3000/api';
+import { API } from './api.config';
 
 @Component({
   selector: 'app-generator',

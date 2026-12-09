@@ -166,7 +166,8 @@ export interface RunStartedEvent {
 export interface TestStartedEvent { testId: string; name: string; attempt?: number; }
 export interface StepStartedEvent { testId: string; stepId: string; }
 export interface StepResultEvent extends StepResult {}
-export interface TestFinishedEvent { testId: string; status: 'passed' | 'failed'; attempts?: number; }
+/** 'skipped' = the test never ran (earlier setup/hook failure, or the run was stopped). */
+export interface TestFinishedEvent { testId: string; status: 'passed' | 'failed' | 'skipped'; attempts?: number; }
 export interface RunSummary {
   passed: number;
   failed: number;
@@ -235,6 +236,7 @@ export const STEP_TYPES: StepTypeSpec[] = [
   ]},
   { type: 'waitFor', kind: 'action', label: 'Wait for selector', fields: [
     { name: 'selector', label: 'Selector', kind: 'text', required: true },
+    { name: 'state', label: 'State (default: attached)', kind: 'text', required: false, options: ['attached', 'visible', 'hidden', 'detached'] },
   ]},
   { type: 'waitMs', kind: 'action', label: 'Wait (ms)', fields: [
     { name: 'ms', label: 'Milliseconds', kind: 'number', required: true, placeholder: '500' },

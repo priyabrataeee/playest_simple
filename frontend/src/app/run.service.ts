@@ -10,7 +10,7 @@ import type {
 } from '@shared/types';
 import { StateService } from './state.service';
 
-const API = 'http://127.0.0.1:3000/api';
+import { API } from './api.config';
 
 @Injectable({ providedIn: 'root' })
 export class RunService {

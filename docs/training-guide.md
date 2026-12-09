@@ -160,7 +160,7 @@ Full type list:
 | `check` | `selector` | Checkboxes only. |
 | `press` | `key`, `selector?` | If selector omitted, presses on the currently focused element / page. |
 | `hover` | `selector` | |
-| `waitFor` | `selector` | Waits for attach; use after route changes. |
+| `waitFor` | `selector`, optional `state` (`attached` default, `visible`, `hidden`, `detached`) | Waits for the element state; use `visible` when the element exists early but appears later. |
 | `waitMs` | `ms` | Last resort — prefer `waitFor`. |
 | `switchFrame` | `selector` | Scope subsequent element ops into the iframe. |
 | `switchToMainFrame` | — | Reset scope back to the page. |
@@ -707,7 +707,7 @@ Actions:
   check              { selector }            # checkbox only
   press              { key, selector? }
   hover              { selector }
-  waitFor            { selector }
+  waitFor            { selector, state? }
   waitMs             { ms }
   switchFrame        { selector }
   switchToMainFrame  {}

@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "start": "node dist/main.js",
+    "start": "node dist/backend/src/main.js",
     "start:dev": "ts-node-dev --respawn --transpile-only -r tsconfig-paths/register src/main.ts",
     "build": "tsc -p tsconfig.build.json"
   },
@@ -14,7 +14,6 @@
     "@playwright/test": "^1.44.1",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.1",
-    "playtest": "file:..",
     "playwright": "^1.44.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
