@@ -2,7 +2,7 @@
 
 Local end-to-end functional testing tool. You author test cases in a browser dashboard; the backend runs them against a target web app using Playwright and streams results back live.
 
-- **No database, no Docker, no cloud, no auth.** Suite state lives in the browser (Import/Export as JSON); the last ~20 runs are held in server memory with a 1-hour TTL.
+- **No database, no Docker, no cloud, no auth.** (The optional AI generator is the one exception: if you tick it, page content goes to the model provider you pick.) Suite state lives in the browser (Import/Export as JSON); the last ~20 runs are held in server memory with a 1-hour TTL.
 - Backend: NestJS + TypeScript + Playwright (Chromium by default; Firefox and WebKit optional).
 - Frontend: Angular + TypeScript (standalone components).
 - Backend binds to `127.0.0.1` only (see [Security model](#security-model)).
@@ -85,7 +85,53 @@ Safety notes:
 - Password fields use `{{env.PASSWORD}}`; the generator adds a placeholder value to the suite's `envVars` that you should replace.
 - Pages behind a login are not reachable; add login steps as shared setup after generating.
 
-`POST /api/generate` takes `{ url, maxPages?, verify?, includeSubmit?, timeoutMs? }` and returns `{ suite, report }`.
+`POST /api/generate` takes `{ url, maxPages?, verify?, includeSubmit?, timeoutMs?, ai?, goal?, allowEuFallback?, allowExternal?, tiers?, apiKeys? }` and returns `{ suite, report }`.
+
+### AI test generation (optional)
+
+The Generator page can ask a model to add tests the rules can't write: multi-step journeys, negative and boundary cases, or tests for a goal you describe in plain English ("fill in the contact form with bad data and check the errors"). Nothing is sent anywhere unless you tick **Use AI to add more tests**.
+
+**Your data leaves this machine when you use it.** The page's headings, link text, button text and form field labels are sent to the model provider you choose. Don't use it on pages with sensitive content.
+
+How it keeps results trustworthy:
+- The model never writes selectors. It picks elements from a catalog of ones the scanner saw, each with a selector verified to match exactly one element, and the backend swaps in the selector.
+- Only 15 safe step types are allowed. `upload`, `download`, frames and popups are rejected, as are links that look like logout/delete/checkout. Submit-type clicks and pressing Enter are rejected unless you tick "Include form-submit tests".
+- Page text is treated as data; instructions hidden in a page are ignored.
+- Every AI test is run once against the real site and dropped if it fails. Failing tests are sent back to the model with the error and retried on the next model in your list.
+- Results are cached per page content for an hour, there is a per-generation spend cap and a call cap, and Claude-on-Bedrock prompts use prompt caching.
+
+#### Choosing models and keys in the UI
+
+Under "Use AI", build the cascade as a list of rows. Each row has a **provider** dropdown (AWS Bedrock, Google Gemini, NVIDIA, OpenCode Zen, OpenRouter) and a **model** dropdown (or "Custom model ID…"). Rows run top to bottom: put the cheapest or most private first. A test only moves to the next row if the previous model could not get it passing.
+
+- For Gemini, NVIDIA, OpenCode and OpenRouter, paste that provider's API key and press **Load models** to fill the dropdown from the provider's own model list. (OpenRouter's list is public and loads without a key; it also shows prices and flags models without tool calling, and those prices feed the cost estimate.)
+- For AWS Bedrock rows, the backend uses your AWS credentials (env vars, `~/.aws` profile or SSO). Bedrock model IDs are not listed from AWS; the dropdown shows the server's configured ones, and you can type any other ID with "Custom model ID…".
+- **Reset to server defaults** restores the cascade from `PLAYTEST_AI_TIERS`.
+
+**Where keys go.** You can also set keys on the server instead (`GEMINI_API_KEY`, `NVIDIA_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`); the UI then says so and a pasted key just overrides it. A key you paste is sent only to your local backend, once per request, over loopback, and used for that request only. It is never written to disk, never added to the suite or its exports, never logged, and never sent back (error text from providers has it replaced with `***`). It lives in the page's memory and is gone when you reload, unless you tick "Remember keys for this browser tab", which keeps it in that tab's session storage until the tab closes. Because the backend has no login, keep it on loopback (the default).
+
+**External providers.** Gemini, NVIDIA, OpenCode and OpenRouter are called through their own APIs, so page content leaves AWS and there is **no EU or London guarantee** (OpenRouter forwards to further providers). Using any of them requires ticking a consent box naming them. Bedrock rows keep their residency: a bare model ID is processed only in `PLAYTEST_AI_REGION`; an `eu.` profile anywhere in the EU; `global.` and non-EU Bedrock profiles are refused. The report and each AI test show where it was processed.
+
+All four are called through their OpenAI-compatible `/chat/completions` endpoint. Defaults: Gemini `https://generativelanguage.googleapis.com/v1beta/openai`, NVIDIA `https://integrate.api.nvidia.com/v1`, OpenCode `https://opencode.ai/zen/v1`, OpenRouter `https://openrouter.ai/api/v1`; override with `GEMINI_BASE_URL`, `NVIDIA_BASE_URL`, `OPENCODE_BASE_URL`, `OPENROUTER_BASE_URL` (https only, or http for localhost). OpenCode models served only through its `/messages` or `/responses` endpoints are not supported; Playtest notes the failure and skips that model. If a model does not support tool calling, Playtest asks for plain JSON and validates it the same way.
+
+#### Server settings (environment variables)
+
+All optional. AI is **on by default** (it still does nothing until you tick the box); set `PLAYTEST_AI=0` to remove it entirely.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PLAYTEST_AI` | on | `0` disables the feature. |
+| `PLAYTEST_AI_REGION` | `AWS_REGION` or `eu-west-2` | Bedrock region. |
+| `PLAYTEST_AI_TIERS` | Nova Lite, Haiku 5.5, Sonnet 5.5 | Default cascade shown in the UI, cheapest first. Bare Bedrock ID = in-region; `eu.` = EU-wide; `provider:model-id` for `gemini`, `nvidia`, `opencode`, `openrouter`. Confirm Bedrock IDs with `aws bedrock list-foundation-models` / `list-inference-profiles`. |
+| `PLAYTEST_AI_ALLOW_EU_FALLBACK` | `1` | `0` = EU-wide Bedrock models are never used. |
+| `PLAYTEST_AI_ALLOW_EXTERNAL` | `1` | `0` locks external providers off, whatever the UI sends. |
+| `PLAYTEST_AI_BUDGET_USD` | `0.5` | Stop calling models once the estimated spend for one generation reaches this. |
+| `PLAYTEST_AI_MAX_CALLS` | `20` | Most model calls in one generation, whatever the prices (protects against unpriced models). |
+| `PLAYTEST_AI_MAX_OUTPUT_TOKENS` | `4096` | Cap per model call. |
+| `PLAYTEST_AI_MAX_TESTS` | `6` | Most tests requested per call. |
+| `PLAYTEST_AI_RATES` | built-in approximations | JSON like `{"amazon.nova-lite-v1:0":[0.072,0.29],"gemini:<model-id>":[0.1,0.4]}` (USD per million input/output tokens), for the estimate and budget. Prices are unknown for Gemini, NVIDIA and OpenCode unless you set them. |
+
+AWS needs model access enabled for each Bedrock model in the region, and IAM permission for `bedrock:InvokeModel` on the models and, for `eu.` profiles, on the profile and the EU regions it routes to. Claude models are billed through AWS Marketplace and may need Marketplace permissions on first use. `GET /api/generate/ai-status` reports what is configured and whether credentials resolve; add `?probe=1` to send a tiny request to each configured model that has a usable key (costs a few tokens).
 
 ### Advanced config (per suite)
 
@@ -130,6 +176,8 @@ The status bar's **remaining** count is computed from the initial planned step t
 - `GET  /api/runs/:id/artifacts/:name` — download a trace.zip / video.webm from a past run.
 - `POST /api/runs/:id/stop` — cancel an in-flight run.
 - `POST /api/generate` — scan a URL and return `{ suite, report }` (see Suite generator).
+- `GET  /api/generate/ai-status` — AI settings and credential check (`?probe=1` to test each model).
+- `POST /api/generate/ai-models` — `{ provider, apiKey? }` → that provider's model list (POST so keys never appear in a URL).
 - `GET  /api/healthz` — liveness (uptime, pid).
 
 ## Learn more

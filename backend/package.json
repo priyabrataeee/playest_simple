@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
+    "@aws-sdk/client-bedrock-runtime": "^3.1187.0",
     "@nestjs/common": "^10.3.9",
     "@nestjs/core": "^10.3.9",
     "@nestjs/platform-express": "^10.3.9",

@@ -3,6 +3,9 @@ import { chromium, Browser, Page } from 'playwright';
 import type { TestSuite } from '@shared/types';
 import { getHandler, substituteEnv, StepExecContext } from '../runs/executor';
 import { autoScrollAll, PageInventory, scanPage } from './inventory';
+import { AiService, AiReport } from '../ai/ai.service';
+import type { AiProvider, ApiKeys } from '../ai/ai.config';
+import { buildCatalog, PageCatalog } from '../ai/catalog';
 import { BLOCKED_LINK, BuildContext, buildPageTests, GeneratedTest, mkStep, Uniq } from './builders';
 
 /**
@@ -26,6 +29,18 @@ export interface GenerateOptions {
   includeSubmit?: boolean;
   /** Run every generated test once and drop failures. Default true. */
   verify?: boolean;
+  /** Ask the AI model for extra tests after the deterministic pass. */
+  ai?: boolean;
+  /** Plain-English goal for the AI (e.g. "test the checkout flow"). */
+  goal?: string;
+  /** Allow escalation to EU-wide models when the in-region model fails. Default true. */
+  allowEuFallback?: boolean;
+  /** Allow external API-key providers (Gemini, NVIDIA, OpenCode). Default false: page content would leave AWS. */
+  allowExternal?: boolean;
+  /** Models for the AI cascade, cheapest first. Defaults to the server's configured cascade. */
+  tiers?: { provider: AiProvider; model: string }[];
+  /** API keys for this request only; never stored or logged. */
+  apiKeys?: ApiKeys;
 }
 
 export interface GenerateReport {
@@ -35,6 +50,7 @@ export interface GenerateReport {
   verified: boolean;
   dropped: { name: string; reason: string }[];
   notes: string[];
+  ai?: AiReport;
 }
 
 export interface GenerateResult { suite: TestSuite; report: GenerateReport; }
@@ -48,11 +64,17 @@ const MAX_LINK_TESTS_PER_PAGE = 3;
 export class GenerateService {
   private readonly logger = new Logger('GenerateService');
 
+  constructor(private readonly ai: AiService) {}
+
   async generate(url: string, opts: GenerateOptions = {}): Promise<GenerateResult> {
     const timeoutMs = opts.timeoutMs ?? 20_000;
     const maxPages = Math.max(1, Math.min(15, opts.maxPages ?? 5));
     const includeSubmit = opts.includeSubmit ?? false;
     const verify = opts.verify ?? true;
+    if (opts.ai && !this.ai.enabled) throw new Error('AI generation is disabled on this backend (PLAYTEST_AI=0).');
+    const useAi = !!opts.ai;
+    const aiTiers = useAi ? await this.ai.resolveTiers(opts.tiers, opts.apiKeys, opts.allowExternal ?? false) : undefined;
+    const catalogs: PageCatalog[] = [];
     const deadline = Date.now() + TOTAL_BUDGET_MS;
 
     const ctxBuild: BuildContext = { envVars: {}, notes: [] };
@@ -99,6 +121,8 @@ export class GenerateService {
         };
         generated.push(...await buildPageTests(inv, uniq, { includeSubmit, maxLinkTests: MAX_LINK_TESTS_PER_PAGE }, ctxBuild));
 
+        if (useAi) catalogs.push(await buildCatalog(inv, uniq, catalogs.length));
+
         for (const link of crawlTargets(inv)) if (!seen.has(pageKey(link))) queue.push(link);
       }
       await bctx.close();
@@ -133,6 +157,19 @@ export class GenerateService {
         }
       }
 
+      // ── AI pass: only adds tests that run green; nothing else changes ──
+      let aiReport: AiReport | undefined;
+      if (useAi && catalogs.length) {
+        const res = await this.ai.enhance({
+          pages: catalogs, origin, existing: kept, goal: opts.goal?.trim() || undefined,
+          allowSideEffects: includeSubmit, allowEuFallback: opts.allowEuFallback ?? true, allowExternal: opts.allowExternal ?? false, tiers: aiTiers, apiKeys: opts.apiKeys,
+          envVars: ctxBuild.envVars, notes: ctxBuild.notes,
+          verify: (g) => this.verifyOne(browser, origin, g, ctxBuild.envVars, timeoutMs),
+        });
+        kept = [...kept, ...res.tests];
+        aiReport = res.report;
+      }
+
       const suite: TestSuite = {
         schemaVersion: 2,
         name: `Generated: ${safeHost(origin)}`,
@@ -143,7 +180,7 @@ export class GenerateService {
       };
       return {
         suite,
-        report: { pagesScanned: scanned, generated: generated.length, kept: kept.length, verified: verify, dropped, notes: ctxBuild.notes },
+        report: { pagesScanned: scanned, generated: generated.length, kept: kept.length, verified: verify, dropped, notes: ctxBuild.notes, ...(aiReport ? { ai: aiReport } : {}) },
       };
     } finally {
       try { await browser.close(); } catch {}

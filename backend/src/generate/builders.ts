@@ -42,7 +42,7 @@ async function firstUnique(uniq: Uniq, candidates: (string | null | undefined | 
 }
 
 // ── selector pickers (each result is verified to match exactly one element) ──
-async function headingSelector(h: InvHeading, uniq: Uniq) {
+export async function headingSelector(h: InvHeading, uniq: Uniq) {
   return firstUnique(uniq, [
     h.testId && `[data-testid="${cssStr(h.testId)}"]`,
     h.id && `#${cssIdent(h.id)}`,
@@ -50,7 +50,7 @@ async function headingSelector(h: InvHeading, uniq: Uniq) {
   ]);
 }
 
-async function linkSelector(l: InvLink, uniq: Uniq) {
+export async function linkSelector(l: InvLink, uniq: Uniq) {
   return firstUnique(uniq, [
     l.testId && `[data-testid="${cssStr(l.testId)}"]`,
     `a[href="${cssStr(l.href)}"]`,
@@ -58,7 +58,7 @@ async function linkSelector(l: InvLink, uniq: Uniq) {
   ]);
 }
 
-async function buttonSelector(b: InvButton, uniq: Uniq, scope = '') {
+export async function buttonSelector(b: InvButton, uniq: Uniq, scope = '') {
   const pre = scope ? `${scope} >> ` : '';
   return firstUnique(uniq, [
     b.testId && `[data-testid="${cssStr(b.testId)}"]`,
@@ -71,11 +71,11 @@ async function buttonSelector(b: InvButton, uniq: Uniq, scope = '') {
   ]);
 }
 
-function formScope(f: InvForm): string {
+export function formScope(f: InvForm): string {
   return f.testId ? `[data-testid="${cssStr(f.testId)}"]` : f.id ? `#${cssIdent(f.id)}` : `form >> nth=${f.index}`;
 }
 
-async function fieldSelector(f: InvField, form: InvForm, uniq: Uniq) {
+export async function fieldSelector(f: InvField, form: InvForm, uniq: Uniq) {
   const scope = formScope(form);
   const tag = f.tag;
   const byName = f.name && (f.type === 'radio' || f.type === 'checkbox') && f.value
