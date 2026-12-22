@@ -14,6 +14,8 @@ export interface LlmRequest {
   maxTokens: number;
   /** API key for external providers, supplied for this request only. Never logged or stored. */
   apiKey?: string;
+  /** Give up on this call after this long. */
+  timeoutMs?: number;
 }
 
 export interface LlmResponse { toolInput?: unknown; text: string; usage: LlmUsage; }
@@ -29,10 +31,10 @@ const VARIANTS: Variant[] = [{ extras: true, cache: true }, { extras: false, cac
 
 /** Bedrock Converse API. Falls back to simpler requests if a model rejects an optional field. */
 export class BedrockTransport implements LlmTransport {
-  private readonly client: { send(cmd: any): Promise<any>; config?: any };
+  private readonly client: { send(cmd: any, options?: any): Promise<any>; config?: any };
   private readonly working = new Map<string, Variant>();
 
-  constructor(region: string, client?: { send(cmd: any): Promise<any>; config?: any }) {
+  constructor(region: string, client?: { send(cmd: any, options?: any): Promise<any>; config?: any }) {
     this.client = client ?? new BedrockRuntimeClient({ region });
   }
 
@@ -63,7 +65,8 @@ export class BedrockTransport implements LlmTransport {
     let lastErr: any;
     for (const v of order) {
       try {
-        const out = await this.client.send(new ConverseCommand(this.buildInput(req, v) as any));
+        const signal = req.timeoutMs ? (globalThis as any).AbortSignal.timeout(req.timeoutMs) : undefined;
+        const out = await this.client.send(new ConverseCommand(this.buildInput(req, v) as any), signal ? { abortSignal: signal } : undefined);
         this.working.set(req.tier.id, v);
         return parse(out);
       } catch (err: any) {

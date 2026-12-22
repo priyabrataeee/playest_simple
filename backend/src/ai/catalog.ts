@@ -1,5 +1,5 @@
 import type { PageInventory } from '../generate/inventory';
-import { buttonSelector, fieldSelector, formScope, headingSelector, linkSelector, Uniq } from '../generate/builders';
+import { buttonSelector, fieldSelector, formScope, headingSelector, linkSelector, textSelector, Uniq } from '../generate/builders';
 
 /**
  * The only elements the model may refer to. Each has a selector already
@@ -8,7 +8,8 @@ import { buttonSelector, fieldSelector, formScope, headingSelector, linkSelector
  */
 export interface CatalogEntry {
   ref: string;
-  kind: 'heading' | 'link' | 'button' | 'field' | 'submit';
+  kind: 'heading' | 'link' | 'button' | 'field' | 'submit' | 'text';
+  hidden?: boolean;       // present in the page but not shown until something happens
   selector: string;
   text?: string;
   type?: string;          // field type
@@ -78,6 +79,22 @@ export async function buildCatalog(inv: PageInventory, uniq: Uniq, index: number
       if (selector) add({ kind: 'submit', selector, text: clip(form.submit.text, 40), form: fname });
     }
   }
+  let lc = 0;
+  for (const f of inv.looseFields ?? []) {
+    if (lc >= MAX.fields || f.type === 'file') continue;
+    const selector = await fieldSelector(f, null, uniq);
+    if (!selector) continue;
+    add({
+      kind: 'field', selector, type: f.type, form: 'no form', required: f.required || undefined,
+      label: clip(f.label || f.placeholder || f.name, 50),
+      options: f.type === 'select' ? f.options.filter((o) => o.value !== '').map((o) => o.value).slice(0, 12) : undefined,
+    });
+    lc++;
+  }
+  for (const t of inv.texts ?? []) {
+    const selector = await textSelector(t, uniq);
+    if (selector) add({ kind: 'text', selector, text: clip(t.text, 80), hidden: t.hidden || undefined });
+  }
   return { index, path: inv.pathAndSearch, title: clip(inv.title, 80), entries };
 }
 
@@ -87,6 +104,7 @@ export function renderCatalogs(pages: PageCatalog[]): string {
     const lines = p.entries.map((e) => {
       switch (e.kind) {
         case 'heading': return `${e.ref} ${e.type} "${e.text}"`;
+        case 'text': return `${e.ref} text${e.hidden ? ' [hidden]' : ''} "${e.text}"`;
         case 'link': return `${e.ref} link "${e.text}" -> ${e.href}`;
         case 'button': return `${e.ref} button "${e.text}"`;
         case 'submit': return `${e.ref} submit "${e.text}" (${e.form})`;

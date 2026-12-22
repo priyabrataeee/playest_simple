@@ -115,6 +115,8 @@ function convertStep(s: RawStep, vc: ValidateCtx): TestStep {
       return mkStep(kind, 'assertCount', { selector: sel(), count });
     }
     case 'assertAttribute':
+      // Some models put the expected attribute value in "value".
+      if (!s.expected && typeof s.value === 'string') s.expected = s.value;
       return mkStep(kind, 'assertAttribute', { selector: sel(), attribute: str(s.attribute, 'assertAttribute.attribute', 60), expected: str(s.expected, 'assertAttribute.expected') });
   }
   return fail(`unsupported step "${s.type}"`);

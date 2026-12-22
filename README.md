@@ -2,7 +2,7 @@
 
 Local end-to-end functional testing tool. You author test cases in a browser dashboard; the backend runs them against a target web app using Playwright and streams results back live.
 
-- **No database, no Docker, no cloud, no auth.** (The optional AI generator is the one exception: if you tick it, page content goes to the model provider you pick.) Suite state lives in the browser (Import/Export as JSON); the last ~20 runs are held in server memory with a 1-hour TTL.
+- **No database, no Docker, no cloud, no auth.** (The optional AI generator is the one exception: if you choose an AI option, page content goes to the model provider you pick.) Suite state lives in the browser (Import/Export as JSON); the last ~20 runs are held in server memory with a 1-hour TTL.
 - Backend: NestJS + TypeScript + Playwright (Chromium by default; Firefox and WebKit optional).
 - Frontend: Angular + TypeScript (standalone components).
 - Backend binds to `127.0.0.1` only (see [Security model](#security-model)).
@@ -77,7 +77,7 @@ The **Generator** page writes a starter suite from a URL. It is deterministic (n
 
 Per page it can generate tests for: page load and URL, key headings and text, structure and accessibility basics (`lang`, image `alt`, single `h1`, viewport meta), clicking internal links, external/download/mail link targets, key buttons, and forms (all fields present, valid sample data accepted, empty submit blocked when fields are required).
 
-Options: **pages to scan** (1–15), **verify** (default on — each test is run once and dropped if it fails, with the reason shown), and **include form-submit tests** (off by default).
+Options: **pages to scan** (1–15), **what to do** — *only write test cases* (nothing is clicked or typed; pages are still opened and read) or *write and run them* (default; each test is run, marked passed or failed, and failing tests stay in the suite), and **include form-submit tests** (off by default).
 
 Safety notes:
 - Links that look like logout, delete, checkout or unsubscribe are never opened or clicked.
@@ -85,24 +85,24 @@ Safety notes:
 - Password fields use `{{env.PASSWORD}}`; the generator adds a placeholder value to the suite's `envVars` that you should replace.
 - Pages behind a login are not reachable; add login steps as shared setup after generating.
 
-`POST /api/generate` takes `{ url, maxPages?, verify?, includeSubmit?, timeoutMs?, ai?, goal?, allowEuFallback?, allowExternal?, tiers?, apiKeys? }` and returns `{ suite, report }`.
+`POST /api/generate` takes `{ url, maxPages?, verify?, includeSubmit?, timeoutMs?, ai?, aiOnly?, goal?, allowEuFallback?, allowExternal?, tiers?, apiKeys? }` and returns `{ suite, report }`.
 
 ### AI test generation (optional)
 
-The Generator page can ask a model to add tests the rules can't write: multi-step journeys, negative and boundary cases, or tests for a goal you describe in plain English ("fill in the contact form with bad data and check the errors"). Nothing is sent anywhere unless you tick **Use AI to add more tests**.
+The Generator page can ask a model to add tests the rules can't write: multi-step journeys, negative and boundary cases, or tests for a goal you describe in plain English ("fill in the contact form with bad data and check the errors"). Choose how tests are written: **Automatic only** (rules, no AI), **Automatic + AI** (rules first, then AI adds what is missing) or **AI only** (every test is written by the AI; no rule-based tests are added). Nothing is sent anywhere unless you choose one of the AI options. In AI-only mode each page can get up to 12 tests, and if the AI produces none that pass you get an empty result with notes saying why.
 
-**Your data leaves this machine when you use it.** The page's headings, link text, button text and form field labels are sent to the model provider you choose. Don't use it on pages with sensitive content.
+**Your data leaves this machine when you use it.** The page's headings, link text, button text, form field labels and short pieces of page text (paragraphs, list items, messages, including hidden ones) are sent to the model provider you choose. Don't use it on pages with sensitive content.
 
 How it keeps results trustworthy:
 - The model never writes selectors. It picks elements from a catalog of ones the scanner saw, each with a selector verified to match exactly one element, and the backend swaps in the selector.
 - Only 15 safe step types are allowed. `upload`, `download`, frames and popups are rejected, as are links that look like logout/delete/checkout. Submit-type clicks and pressing Enter are rejected unless you tick "Include form-submit tests".
 - Page text is treated as data; instructions hidden in a page are ignored.
-- Every AI test is run once against the real site and dropped if it fails. Failing tests are sent back to the model with the error and retried on the next model in your list.
+- The AI only writes tests; Playtest runs them. In *write and run* mode a failing AI test is sent back to the model with the error for a correction (then to the next model in your list); tests marked "rewritten after failing" passed only after that, so check they still test what you meant. If it still fails, the original stays in the suite, marked failed.
 - Results are cached per page content for an hour, there is a per-generation spend cap and a call cap, and Claude-on-Bedrock prompts use prompt caching.
 
 #### Choosing models and keys in the UI
 
-Under "Use AI", build the cascade as a list of rows. Each row has a **provider** dropdown (AWS Bedrock, Google Gemini, NVIDIA, OpenCode Zen, OpenRouter) and a **model** dropdown (or "Custom model ID…"). Rows run top to bottom: put the cheapest or most private first. A test only moves to the next row if the previous model could not get it passing.
+With an AI option chosen, build the cascade as a list of rows. Each row has a **provider** dropdown (AWS Bedrock, Google Gemini, NVIDIA, OpenCode Zen, OpenRouter) and a **model** dropdown (or "Custom model ID…"). Rows run top to bottom: put the cheapest or most private first. A test only moves to the next row if the previous model could not get it passing (in write-only mode, later rows are used only if a model call fails).
 
 - For Gemini, NVIDIA, OpenCode and OpenRouter, paste that provider's API key and press **Load models** to fill the dropdown from the provider's own model list. (OpenRouter's list is public and loads without a key; it also shows prices and flags models without tool calling, and those prices feed the cost estimate.)
 - For AWS Bedrock rows, the backend uses your AWS credentials (env vars, `~/.aws` profile or SSO). Bedrock model IDs are not listed from AWS; the dropdown shows the server's configured ones, and you can type any other ID with "Custom model ID…".
@@ -116,7 +116,7 @@ All four are called through their OpenAI-compatible `/chat/completions` endpoint
 
 #### Server settings (environment variables)
 
-All optional. AI is **on by default** (it still does nothing until you tick the box); set `PLAYTEST_AI=0` to remove it entirely.
+All optional. AI is **on by default** (it still does nothing until you choose an AI option); set `PLAYTEST_AI=0` to remove it entirely.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -129,6 +129,8 @@ All optional. AI is **on by default** (it still does nothing until you tick the 
 | `PLAYTEST_AI_MAX_CALLS` | `20` | Most model calls in one generation, whatever the prices (protects against unpriced models). |
 | `PLAYTEST_AI_MAX_OUTPUT_TOKENS` | `4096` | Cap per model call. |
 | `PLAYTEST_AI_MAX_TESTS` | `6` | Most tests requested per call. |
+| `PLAYTEST_AI_CALL_TIMEOUT_SEC` | `90` | Longest wait for one model reply; a model that times out is skipped for the rest of the run. |
+| `PLAYTEST_AI_TIME_LIMIT_SEC` | `270` | The whole generation stops adding AI tests after this, so the browser request does not fail. |
 | `PLAYTEST_AI_RATES` | built-in approximations | JSON like `{"amazon.nova-lite-v1:0":[0.072,0.29],"gemini:<model-id>":[0.1,0.4]}` (USD per million input/output tokens), for the estimate and budget. Prices are unknown for Gemini, NVIDIA and OpenCode unless you set them. |
 
 AWS needs model access enabled for each Bedrock model in the region, and IAM permission for `bedrock:InvokeModel` on the models and, for `eu.` profiles, on the profile and the EU regions it routes to. Claude models are billed through AWS Marketplace and may need Marketplace permissions on first use. `GET /api/generate/ai-status` reports what is configured and whether credentials resolve; add `?probe=1` to send a tiny request to each configured model that has a usable key (costs a few tokens).

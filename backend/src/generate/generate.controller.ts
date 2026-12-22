@@ -54,6 +54,10 @@ class GenerateDto {
   @IsOptional() @IsBoolean()
   ai?: boolean;
 
+  /** Return only AI-written tests (no rule-based ones). */
+  @IsOptional() @IsBoolean()
+  aiOnly?: boolean;
+
   /** Plain-English goal for the AI. */
   @IsOptional() @IsString() @MaxLength(500)
   goal?: string;
@@ -94,14 +98,14 @@ export class GenerateController {
 
   @Post()
   async generate(@Body() body: GenerateDto): Promise<GenerateResult> {
-    if (body.ai && !this.ai.enabled) {
+    if ((body.ai || body.aiOnly) && !this.ai.enabled) {
       throw new BadRequestException({ error: 'AI generation is disabled on this backend', detail: 'Remove PLAYTEST_AI=0 and restart.' });
     }
     try {
       return await this.svc.generate(body.url, {
         timeoutMs: body.timeoutMs, maxPages: body.maxPages,
         includeSubmit: body.includeSubmit, verify: body.verify,
-        ai: body.ai, goal: body.goal, allowEuFallback: body.allowEuFallback, allowExternal: body.allowExternal,
+        ai: body.ai, aiOnly: body.aiOnly, goal: body.goal, allowEuFallback: body.allowEuFallback, allowExternal: body.allowExternal,
         tiers: body.tiers, apiKeys: body.apiKeys,
       });
     } catch (err: any) {

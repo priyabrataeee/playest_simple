@@ -11,7 +11,8 @@ interface GenerateReport {
   generated: number;
   kept: number;
   verified: boolean;
-  dropped: { name: string; reason: string }[];
+  failing: { id: string; name: string; reason: string }[];
+  notRun: string[];
   notes: string[];
   ai?: AiReport;
 }
@@ -21,9 +22,8 @@ interface AiReport {
   goal?: string;
   testsAdded: number;
   addedByScope: { inRegion: number; eu: number; external: number };
-  aiTests: { name: string; tierId: string; scope: 'in-region' | 'eu' | 'external'; page: string }[];
+  aiTests: { name: string; tierId: string; scope: 'in-region' | 'eu' | 'external'; page: string; repaired?: boolean }[];
   rejected: { name: string; reason: string }[];
-  dropped: { name: string; reason: string }[];
   cacheHits: number;
   tiers: { id: string; scope: string; calls: number; inputTokens: number; outputTokens: number; estCostUsd: number | null }[];
   estCostUsd: number;
@@ -50,6 +50,7 @@ interface ModelList { loading: boolean; models: ModelOpt[]; error?: string; load
 const KEY_RE = /^[\x21-\x7e]{8,512}$/;          // same rule the backend applies
 const KEYS_STORAGE = 'playtest.apiKeys';          // sessionStorage only, and only if the user opts in
 const CUSTOM = '__custom__';
+type GenMode = 'rules' | 'both' | 'ai';
 
 @Component({
   selector: 'app-generator',
@@ -72,6 +73,17 @@ const CUSTOM = '__custom__';
              (keydown.enter)="generate()"
              [disabled]="loading()"/>
 
+      <div style="margin-top: 12px;">
+        <div class="hint"><strong>What should it do?</strong></div>
+        <label style="margin: 4px 0 0; display: block;">
+          <input type="radio" name="runMode" [value]="false" [ngModel]="verify()" (ngModelChange)="verify.set($event)" [disabled]="loading()"/>
+          Only write test cases <span style="color: var(--muted);">— nothing is clicked or typed</span>
+        </label>
+        <label style="margin: 4px 0 0; display: block;">
+          <input type="radio" name="runMode" [value]="true" [ngModel]="verify()" (ngModelChange)="verify.set($event)" [disabled]="loading()"/>
+          Write test cases and run them <span style="color: var(--muted);">— shows which pass and fail</span>
+        </label>
+      </div>
       <div class="row" style="margin-top: 12px; align-items: center; gap: 16px; flex-wrap: wrap;">
         <label style="margin: 0;">Pages to scan
           <select [ngModel]="maxPages()" (ngModelChange)="maxPages.set(+$event)" [disabled]="loading()" style="width: auto; margin-left: 6px;">
@@ -79,22 +91,19 @@ const CUSTOM = '__custom__';
           </select>
         </label>
         <label style="margin: 0;">
-          <input type="checkbox" [ngModel]="verify()" (ngModelChange)="verify.set($event)" [disabled]="loading()"/>
-          Verify tests (drop any that fail)
-        </label>
-        <label style="margin: 0;">
           <input type="checkbox" [ngModel]="includeSubmit()" (ngModelChange)="includeSubmit.set($event)" [disabled]="loading()"/>
           Include form-submit tests
         </label>
       </div>
       <div *ngIf="aiStatus()?.enabled" style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
-        <label style="margin: 0;">
-          <input type="checkbox" [ngModel]="useAi()" (ngModelChange)="useAi.set($event)" [disabled]="loading()"/>
-          Use AI to add more tests
+        <div class="hint"><strong>How should the tests be written?</strong></div>
+        <label *ngFor="let m of MODES" style="margin: 4px 0 0; display: block;">
+          <input type="radio" name="genMode" [value]="m.id" [ngModel]="mode()" (ngModelChange)="mode.set($event)" [disabled]="loading()"/>
+          {{ m.label }} <span style="color: var(--muted);">— {{ m.note }}</span>
         </label>
-        <div class="hint" style="margin-top: 4px;">
+        <div *ngIf="useAi()" class="hint" style="margin-top: 8px;">
           Models are tried top to bottom; a test only moves to the next model if the previous one could not get it passing.
-          Every AI test is run once against the real site and dropped if it fails.
+          When running is on, a failing test is shown to the AI for one correction per model; if it still fails it stays in the list, marked failed.
         </div>
 
         <ng-container *ngIf="useAi()">
@@ -150,7 +159,7 @@ const CUSTOM = '__custom__';
 
             <label style="margin-top: 8px;">
               <input type="checkbox" [ngModel]="consent()" (ngModelChange)="consent.set($event)" [disabled]="loading()"/>
-              I understand that page content (headings, link and button text, form labels) will be sent to
+              I understand that page content (headings, link and button text, form labels, page text and messages) will be sent to
               <strong>{{ externalLabels() }}</strong>, outside AWS and with no EU or {{ aiStatus()!.region }} guarantee.
             </label>
           </ng-container>
@@ -178,9 +187,9 @@ const CUSTOM = '__custom__';
         <button (click)="generate()" [disabled]="!canGenerate()">
           {{ loading() ? '⟳ Generating…' : '▶ Generate' }}
         </button>
-        <button class="ghost" (click)="downloadJson()" [disabled]="!suite()">Download JSON</button>
-        <button class="ghost" (click)="copyToClipboard()" [disabled]="!suite()">Copy JSON</button>
-        <button class="ghost" (click)="sendToDashboard()" [disabled]="!suite()">Send to Dashboard →</button>
+        <button class="ghost" (click)="downloadJson()" [disabled]="!suite()?.tests?.length">Download JSON</button>
+        <button class="ghost" (click)="copyToClipboard()" [disabled]="!suite()?.tests?.length">Copy JSON</button>
+        <button class="ghost" (click)="sendToDashboard()" [disabled]="!suite()?.tests?.length">Send to Dashboard →</button>
       </div>
 
       <div *ngIf="error()" style="margin-top: 12px; color: #fca5a5;">
@@ -203,11 +212,11 @@ const CUSTOM = '__custom__';
       <div *ngIf="report() as r" class="hint" style="margin-bottom: 10px;">
         Scanned {{ r.pagesScanned.length }} page{{ r.pagesScanned.length === 1 ? '' : 's' }}
         ({{ r.pagesScanned.join(', ') }}).
-        <ng-container *ngIf="r.verified">Verified: kept {{ r.kept }} of {{ r.generated }} generated tests.</ng-container>
-        <ng-container *ngIf="!r.verified">Not verified — {{ r.generated }} tests generated; some may fail.</ng-container>
-        <details *ngIf="r.dropped.length" style="margin-top: 6px;">
-          <summary>{{ r.dropped.length }} test{{ r.dropped.length === 1 ? '' : 's' }} dropped (failed verification)</summary>
-          <ul style="margin: 4px 0 0 20px;"><li *ngFor="let d of r.dropped"><strong>{{ d.name }}</strong> — {{ d.reason }}</li></ul>
+        <ng-container *ngIf="r.verified">Ran the tests: {{ suite()!.tests.length - r.failing.length - r.notRun.length }} passed, {{ r.failing.length }} failed<span *ngIf="r.notRun.length">, {{ r.notRun.length }} not run</span>.</ng-container>
+        <ng-container *ngIf="!r.verified">Written only — no test was run.</ng-container>
+        <details *ngIf="r.failing.length" open style="margin-top: 6px;">
+          <summary>{{ r.failing.length }} test{{ r.failing.length === 1 ? '' : 's' }} with failing steps (kept in the suite)</summary>
+          <ul style="margin: 4px 0 0 20px;"><li *ngFor="let f of r.failing"><strong>{{ f.name }}</strong> — {{ f.reason }}</li></ul>
         </details>
         <details *ngIf="r.notes.length" style="margin-top: 6px;">
           <summary>{{ r.notes.length }} note{{ r.notes.length === 1 ? '' : 's' }}</summary>
@@ -227,12 +236,9 @@ const CUSTOM = '__custom__';
               {{ t.inputTokens }} in / {{ t.outputTokens }} out<span *ngIf="t.estCostUsd !== null"> ≈ \${{ t.estCostUsd }}</span></li>
           </ul>
         </details>
-        <details *ngIf="a.rejected.length || a.dropped.length" style="margin-top: 4px;">
-          <summary>{{ a.rejected.length + a.dropped.length }} AI test(s) not kept</summary>
-          <ul style="margin: 4px 0 0 20px;">
-            <li *ngFor="let r of a.rejected"><strong>{{ r.name }}</strong> — rejected: {{ r.reason }}</li>
-            <li *ngFor="let d of a.dropped"><strong>{{ d.name }}</strong> — failed verification: {{ d.reason }}</li>
-          </ul>
+        <details *ngIf="a.rejected.length" style="margin-top: 4px;">
+          <summary>{{ a.rejected.length }} AI suggestion(s) rejected as invalid or unsafe</summary>
+          <ul style="margin: 4px 0 0 20px;"><li *ngFor="let r of a.rejected"><strong>{{ r.name }}</strong> — {{ r.reason }}</li></ul>
         </details>
       </div>
 
@@ -240,6 +246,7 @@ const CUSTOM = '__custom__';
       <ul style="margin: 0 0 12px 20px; color: var(--text); font-size: 13px;">
         <li *ngFor="let t of suite()!.tests">
           <strong>{{ t.name }}</strong>
+          <span *ngIf="status(t.id) as st" style="margin-left: 6px; font-size: 11px;" [style.color]="st === 'passed' ? 'var(--success)' : st === 'failed' ? '#fca5a5' : 'var(--muted)'">{{ st }}</span>
           <span *ngIf="badge(t.name) as b" style="margin-left: 6px; font-size: 11px; padding: 1px 6px; border: 1px solid var(--border); border-radius: 8px; color: var(--muted);">{{ b }}</span>
           <span style="color: var(--muted); font-family: monospace; font-size: 12px;"> — {{ t.steps.length }} steps</span>
         </li>
@@ -275,7 +282,13 @@ export class GeneratorComponent {
   verify = signal(true);
   includeSubmit = signal(false);
   aiStatus = signal<AiStatus | null>(null);
-  useAi = signal(false);
+  readonly MODES: { id: GenMode; label: string; note: string }[] = [
+    { id: 'rules', label: 'Automatic only', note: 'built-in rules, no AI' },
+    { id: 'both', label: 'Automatic + AI', note: 'rules first, then AI adds what is missing' },
+    { id: 'ai', label: 'AI only', note: 'every test is written by the AI' },
+  ];
+  mode = signal<GenMode>('rules');
+  useAi = computed(() => this.mode() !== 'rules' && !!this.aiStatus()?.enabled);
   goal = signal('');
   allowEuFallback = signal(true);
   rows = signal<TierRow[]>([]);
@@ -412,11 +425,18 @@ export class GeneratorComponent {
   }
 
   /** "AI · region" / "AI · EU" for AI-written tests, so you can see where each was processed. */
+  status(id: string): 'passed' | 'failed' | 'not run' | null {
+    const r = this.report();
+    if (!r) return null;
+    if (r.failing.some((f) => f.id === id)) return 'failed';
+    return r.notRun.includes(id) ? 'not run' : 'passed';
+  }
+
   badge(name: string): string | null {
     const t = this.report()?.ai?.aiTests.find((x) => x.name === name);
     if (!t) return null;
-    if (t.scope === 'external') return `AI · ${t.tierId.split(':')[0]} (external)`;
-    return t.scope === 'eu' ? 'AI · EU' : `AI · ${this.aiStatus()?.region ?? 'in-region'}`;
+    if (t.scope === 'external') return `AI · ${t.tierId.split(':')[0]} (external)${t.repaired ? ' · rewritten after failing' : ''}`;
+    return (t.scope === 'eu' ? 'AI · EU' : `AI · ${this.aiStatus()?.region ?? 'in-region'}`) + (t.repaired ? ' · rewritten after failing' : '');
   }
 
   canGenerate(): boolean {
@@ -429,6 +449,7 @@ export class GeneratorComponent {
     for (const p of ext) if (this.keyValid(p)) apiKeys[p] = this.keys()[p];
     return {
       ai: true,
+      aiOnly: this.mode() === 'ai',
       goal: this.goal().trim() || undefined,
       tiers: this.rows().map((r) => ({ provider: r.provider, model: r.model.trim() })),
       allowEuFallback: this.allowEuFallback(),
@@ -454,7 +475,7 @@ export class GeneratorComponent {
           maxPages: this.maxPages(),
           verify: this.verify(),
           includeSubmit: this.includeSubmit(),
-          ...(this.useAi() && this.aiStatus()?.enabled ? this.aiPayload() : {}),
+          ...(this.useAi() ? this.aiPayload() : {}),
         }),
       });
       if (!res.ok) {

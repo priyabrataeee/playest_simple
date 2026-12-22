@@ -41,7 +41,7 @@ export class OpenAiCompatTransport implements LlmTransport {
     let lastErr: any;
     for (const v of known ? [known] : VARIANTS) {
       try {
-        const out = await this.post(url, key, this.body(req, v, provider), provider);
+        const out = await this.post(url, key, this.body(req, v, provider), provider, req.timeoutMs ?? this.timeoutMs);
         this.working.set(req.tier.id, v);
         return parse(out);
       } catch (err: any) {
@@ -68,19 +68,21 @@ export class OpenAiCompatTransport implements LlmTransport {
     return body;
   }
 
-  private async post(url: string, key: string, body: unknown, provider: string): Promise<any> {
+  private async post(url: string, key: string, body: unknown, provider: string, timeoutMs: number): Promise<any> {
     let res;
+    let text: string;
     try {
       res = await this.fetchFn(url, {
         method: 'POST',
         headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', ...(provider === 'openrouter' ? { 'X-Title': 'Playtest' } : {}) },
         body: JSON.stringify(body),
-        signal: (globalThis as any).AbortSignal?.timeout?.(this.timeoutMs),
+        signal: (globalThis as any).AbortSignal?.timeout?.(timeoutMs),
       });
+      text = await res.text();
     } catch (err: any) {
-      throw Object.assign(new Error(scrub(String(err?.message || err), key)), { name: 'ServiceException' });
+      const name = /timeout|abort/i.test(`${err?.name} ${err?.message}`) ? 'TimeoutError' : 'ServiceException';
+      throw Object.assign(new Error(scrub(String(err?.message || err), key)), { name });
     }
-    const text = await res.text();
     if (!res.ok) {
       let detail = text;
       try { const j = JSON.parse(text); detail = j?.error?.message ?? j?.message ?? j?.[0]?.error?.message ?? text; } catch { /* plain text */ }

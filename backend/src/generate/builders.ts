@@ -1,6 +1,6 @@
 import { v4 as uuid } from 'uuid';
 import type { TestCase, TestStep } from '@shared/types';
-import type { InvButton, InvField, InvForm, InvHeading, InvLink, PageInventory } from './inventory';
+import type { InvButton, InvField, InvForm, InvHeading, InvLink, InvText, PageInventory } from './inventory';
 
 export type Uniq = (selector: string) => Promise<string | null>;
 
@@ -75,8 +75,16 @@ export function formScope(f: InvForm): string {
   return f.testId ? `[data-testid="${cssStr(f.testId)}"]` : f.id ? `#${cssIdent(f.id)}` : `form >> nth=${f.index}`;
 }
 
-export async function fieldSelector(f: InvField, form: InvForm, uniq: Uniq) {
-  const scope = formScope(form);
+export async function textSelector(t: InvText, uniq: Uniq) {
+  return firstUnique(uniq, [
+    t.testId && `[data-testid="${cssStr(t.testId)}"]`,
+    t.id && `#${cssIdent(t.id)}`,
+    `${t.tag}:has-text(${textArg(t.text)})`,
+  ]);
+}
+
+export async function fieldSelector(f: InvField, form: InvForm | null, uniq: Uniq) {
+  const scope = form ? formScope(form) : null;
   const tag = f.tag;
   const byName = f.name && (f.type === 'radio' || f.type === 'checkbox') && f.value
     ? `${tag}[name="${cssStr(f.name)}"][value="${cssStr(f.value)}"]`
@@ -86,8 +94,8 @@ export async function fieldSelector(f: InvField, form: InvForm, uniq: Uniq) {
     f.id && `#${cssIdent(f.id)}`,
     byName,
     f.placeholder && `${tag}[placeholder="${cssStr(f.placeholder)}"]`,
-    byName && `${scope} >> ${byName}`,
-    f.placeholder && `${scope} >> ${tag}[placeholder="${cssStr(f.placeholder)}"]`,
+    scope && byName && `${scope} >> ${byName}`,
+    scope && f.placeholder && `${scope} >> ${tag}[placeholder="${cssStr(f.placeholder)}"]`,
   ]);
 }
 

@@ -25,9 +25,8 @@ export interface AiReport {
   goal?: string;
   testsAdded: number;
   addedByScope: { inRegion: number; eu: number; external: number };
-  aiTests: { name: string; tierId: string; scope: AiScope; page: string }[];
+  aiTests: { name: string; tierId: string; scope: AiScope; page: string; repaired?: boolean }[];
   rejected: Rejected[];
-  dropped: { name: string; reason: string }[];
   cacheHits: number;
   tiers: AiTierReport[];
   estCostUsd: number;
@@ -40,6 +39,8 @@ export interface EnhanceInput {
   origin: string;
   existing: GeneratedTest[];
   goal?: string;
+  /** No rule-based tests exist: the model writes the whole suite. */
+  aiOnly?: boolean;
   allowSideEffects: boolean;
   allowEuFallback: boolean;
   allowExternal: boolean;
@@ -49,14 +50,24 @@ export interface EnhanceInput {
   apiKeys?: ApiKeys;
   envVars: Record<string, string>;
   notes: string[];
-  /** Runs a test once; returns a failure reason, or null if it passed. */
-  verify: (g: GeneratedTest) => Promise<string | null>;
+  /** Epoch ms by which the AI pass must be finished. */
+  deadline?: number;
+  /** Runs every step of a test; returns what failed, or null if all passed. Absent = write tests only, run nothing. */
+  verify?: (g: GeneratedTest) => Promise<string | null>;
 }
 
+/** How each AI test did when it was run (write-and-run mode). */
+export interface AiOutcomes { failing: { id: string; name: string; reason: string }[]; notRun: string[]; }
+interface Kept { t: ValidTest; tier: AiTier; error?: string; notRun?: boolean; repaired?: boolean; }
 interface CachedTest { name: string; raw: RawStep[]; tierId: string; }
 const CACHE_TTL_MS = 60 * 60 * 1000;
 const CACHE_MAX = 50;
-const FATAL_ERRORS = new Set(['AccessDeniedException', 'ResourceNotFoundException', 'ValidationException']);
+const FATAL_ERRORS = new Set(['AccessDeniedException', 'ResourceNotFoundException', 'ValidationException', 'TimeoutError']);
+const MIN_CALL_MS = 8_000;
+// Writing a whole suite needs more room than filling gaps.
+const AI_ONLY_MAX_TESTS = 12;
+const AI_ONLY_MAX_TOKENS = 8192;
+const timeUp = (deadline?: number, need = 0) => deadline !== undefined && Date.now() + need >= deadline;
 const strip = (n: string) => n.replace(/^\[AI\] /, '');
 
 @Injectable()
@@ -160,60 +171,66 @@ export class AiService {
   }
 
   // ── Cascade ────────────────────────────────────────────────────────────────
-  async enhance(input: EnhanceInput): Promise<{ tests: GeneratedTest[]; report: AiReport }> {
+  async enhance(input: EnhanceInput): Promise<{ tests: GeneratedTest[]; report: AiReport; outcomes: AiOutcomes }> {
     const tiers = this.tiersFor(input.allowEuFallback, input.allowExternal, input.tiers);
     const rep = this.newReport(input.goal, input.tiers ?? this.config.tiers);
     const out: GeneratedTest[] = [];
+    const outcomes: AiOutcomes = { failing: [], notRun: [] };
     if (tiers.length === 0) {
       input.notes.push('AI skipped: no model is allowed for this request (in-region model missing, or EU / external models not permitted).');
-      return { tests: out, report: rep };
+      return { tests: out, report: rep, outcomes };
     }
     rep.used = true;
     const disabled = new Set<string>();
     const units = input.goal ? [input.pages] : input.pages.map((p) => [p]);
     for (const pages of units) {
       if (rep.budgetReached) break;
-      out.push(...await this.runUnit(pages, tiers, disabled, input, rep, input.apiKeys ?? {}));
+      if (timeUp(input.deadline, MIN_CALL_MS)) { input.notes.push('AI stopped early: the time limit for this generation was reached.'); break; }
+      // Tell the model what the AI has already written, so pages do not repeat each other.
+      out.push(...await this.runUnit(pages, tiers, disabled, { ...input, existing: [...input.existing, ...out] }, rep, input.apiKeys ?? {}, outcomes));
     }
     rep.estCostUsd = round(rep.tiers.reduce((s, t) => s + (t.estCostUsd ?? 0), 0));
-    return { tests: out, report: rep };
+    return { tests: out, report: rep, outcomes };
   }
 
   private async runUnit(
-    pages: PageCatalog[], tiers: AiTier[], disabled: Set<string>, input: EnhanceInput, rep: AiReport, keys: ApiKeys,
+    pages: PageCatalog[], tiers: AiTier[], disabled: Set<string>, input: EnhanceInput, rep: AiReport, keys: ApiKeys, outcomes: AiOutcomes,
   ): Promise<GeneratedTest[]> {
     const entries = new Map(pages.flatMap((p) => p.entries.map((e) => [e.ref, e] as const)));
     const pagePaths: string[] = [];
     input.pages.forEach((p) => { pagePaths[p.index] = p.path; });
     const vc: ValidateCtx = {
       entries, pagePaths, origin: input.origin, allowSideEffects: input.allowSideEffects,
-      envVars: input.envVars, maxTests: this.config.maxTestsPerCall,
+      envVars: input.envVars, maxTests: input.aiOnly ? Math.max(this.config.maxTestsPerCall, AI_ONLY_MAX_TESTS) : this.config.maxTestsPerCall,
     };
     const paths = new Set(pages.map((p) => p.path));
-    const existing = input.existing.filter((g) => input.goal || paths.has(g.page)).map((g) => g.test.name);
+    const existing = input.existing.filter((g) => input.goal || paths.has(g.page) || g.test.name.startsWith('[AI]')).map((g) => g.test.name);
     const prefix = pagesBlock(renderCatalogs(pages), existing);
-    const key = createHash('sha1').update(JSON.stringify([PROMPT_VERSION, tiers.map((t) => t.id), prefix, input.goal ?? '', input.allowSideEffects, vc.maxTests])).digest('hex');
+    const key = createHash('sha1').update(JSON.stringify([PROMPT_VERSION, tiers.map((t) => t.id), prefix, input.goal ?? '', input.allowSideEffects, vc.maxTests, !!input.aiOnly, !!input.verify])).digest('hex');
 
-    const kept: { t: ValidTest; tier: AiTier }[] = [];
+    const kept: Kept[] = [];
     const tierById = (id: string) => tiers.find((t) => t.id === id) ?? tiers[0];
-    const verify = (t: ValidTest) => input.verify(toGenerated(t));
+    /** Runs a test and records it. A failing test is kept, never discarded. */
+    const check = async (t: ValidTest, tier: AiTier): Promise<Kept> => {
+      if (!input.verify || timeUp(input.deadline)) return { t, tier, notRun: true };
+      return { t, tier, error: (await input.verify(toGenerated(t))) ?? undefined };
+    };
 
-    // Cache: reuse earlier model output for an identical page, but re-verify it.
+    // Cache: reuse earlier model output for an identical page, but run it again.
     const hit = this.cache.get(key);
     if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
       rep.cacheHits++;
       const v = validateAiTests({ tests: hit.tests.map((c) => ({ name: c.name, steps: c.raw })) }, vc);
-      for (const t of v.tests) {
-        if (!(await verify(t))) kept.push({ t, tier: tierById(hit.tests.find((c) => `[AI] ${c.name}` === t.name)?.tierId ?? tiers[0].id) });
-      }
-      return this.finish(kept, key, rep);
+      for (const t of v.tests) kept.push(await check(t, tierById(hit.tests.find((c) => `[AI] ${c.name}` === t.name)?.tierId ?? tiers[0].id)));
+      return this.finish(kept, key, rep, outcomes);
     }
 
     // 1. Generate, trying the next tier only if a call itself fails.
     let genIdx = -1; let resp: unknown = null;
     for (let i = 0; i < tiers.length && resp === null; i++) {
       if (disabled.has(tiers[i].id)) continue;
-      resp = await this.call(tiers[i], prefix, generateTail({ goal: input.goal, allowSideEffects: input.allowSideEffects, maxTests: vc.maxTests }), disabled, input.notes, rep, keys);
+      resp = await this.call(tiers[i], prefix, generateTail({ goal: input.goal, aiOnly: input.aiOnly, allowSideEffects: input.allowSideEffects, maxTests: vc.maxTests }), disabled, input.notes, rep, keys, input.deadline,
+        input.aiOnly ? Math.max(this.config.maxOutputTokens, AI_ONLY_MAX_TOKENS) : undefined);
       if (resp !== null) genIdx = i;
       if (rep.budgetReached) break;
     }
@@ -221,53 +238,61 @@ export class AiService {
 
     const v = validateAiTests(resp, vc);
     rep.rejected.push(...v.rejected);
-    let failures: { t: ValidTest; error: string }[] = [];
+    let failures: Kept[] = [];
     for (const t of v.tests) {
-      const err = await verify(t);
-      if (err) failures.push({ t, error: err }); else kept.push({ t, tier: tiers[genIdx] });
+      const k = await check(t, tiers[genIdx]);
+      if (k.error) failures.push(k); else kept.push(k);
     }
 
-    // 2. Repair failures: one attempt per tier, cheapest first.
+    // 2. Ask for corrected versions of failing tests: one attempt per tier, cheapest first.
     for (let i = genIdx; i < tiers.length && failures.length > 0; i++) {
       if (disabled.has(tiers[i].id)) continue;
       if (rep.budgetReached) break;
-      const r = await this.call(tiers[i], prefix, repairTail(failures.map((f) => ({ name: strip(f.t.name), steps: f.t.raw, error: f.error })), input.allowSideEffects), disabled, input.notes, rep, keys);
+      const r = await this.call(tiers[i], prefix, repairTail(failures.map((f) => ({ name: strip(f.t.name), steps: f.t.raw, error: f.error! })), input.allowSideEffects), disabled, input.notes, rep, keys, input.deadline);
       if (r === null) continue;
       const rv = validateAiTests(r, { ...vc, maxTests: failures.length });
       rep.rejected.push(...rv.rejected);
       const byName = new Map(failures.map((f) => [strip(f.t.name), f]));
-      const next: typeof failures = [];
       for (const nt of rv.tests) {
         const orig = byName.get(strip(nt.name));
         if (!orig) continue;
+        const k = await check(nt, tiers[i]);
+        if (k.error || k.notRun) continue;            // no better: keep the original and its failure
         byName.delete(strip(nt.name));
-        const err = await verify(nt);
-        if (err) next.push({ t: nt, error: err }); else kept.push({ t: nt, tier: tiers[i] });
+        kept.push({ ...k, repaired: true });
       }
-      failures = [...next, ...byName.values()];
+      failures = [...byName.values()];
     }
-    for (const f of failures) rep.dropped.push({ name: f.t.name, reason: f.error });
+    // Whatever still fails stays in the suite, so it can be seen and run.
+    kept.push(...failures);
 
-    return this.finish(kept, key, rep);
+    return this.finish(kept, key, rep, outcomes);
   }
 
-  private finish(kept: { t: ValidTest; tier: AiTier }[], key: string, rep: AiReport): GeneratedTest[] {
-    for (const k of kept) {
+  private finish(kept: Kept[], key: string, rep: AiReport, outcomes: AiOutcomes): GeneratedTest[] {
+    const tests = kept.map((k) => {
+      const g = toGenerated(k.t);
       rep.testsAdded++;
       if (k.tier.scope === 'eu') rep.addedByScope.eu++; else if (k.tier.scope === 'external') rep.addedByScope.external++; else rep.addedByScope.inRegion++;
-      rep.aiTests.push({ name: k.t.name, tierId: k.tier.id, scope: k.tier.scope, page: k.t.page });
-    }
+      rep.aiTests.push({ name: k.t.name, tierId: k.tier.id, scope: k.tier.scope, page: k.t.page, ...(k.repaired ? { repaired: true } : {}) });
+      if (k.error) outcomes.failing.push({ id: g.test.id, name: g.test.name, reason: k.error });
+      if (k.notRun) outcomes.notRun.push(g.test.id);
+      return g;
+    });
     if (kept.length) {
       if (this.cache.size >= CACHE_MAX) this.cache.delete(this.cache.keys().next().value as string);
       this.cache.set(key, { at: Date.now(), tests: kept.map((k) => ({ name: strip(k.t.name), raw: k.t.raw, tierId: k.tier.id })) });
     }
-    return kept.map((k) => toGenerated(k.t));
+    return tests;
   }
 
   /** One model call. Returns the tool input (or JSON from text), or null on any failure. */
   private async call(
     tier: AiTier, prefix: string, tail: string, disabled: Set<string>, notes: string[], rep: AiReport, keys: ApiKeys,
+    deadline?: number,
+    maxTokens: number = this.config.maxOutputTokens,
   ): Promise<unknown | null> {
+    if (timeUp(deadline, MIN_CALL_MS)) return null;
     const cost = rep.tiers.reduce((s, t) => s + (t.estCostUsd ?? 0), 0);
     const calls = rep.tiers.reduce((s, t) => s + t.calls, 0);
     if ((this.config.budgetUsd > 0 && cost >= this.config.budgetUsd) || calls >= this.config.maxCalls) {
@@ -278,14 +303,15 @@ export class AiService {
       return null;
     }
     const tr = rep.tiers.find((t) => t.id === tier.id)!;
+    tr.calls++;                       // failed calls count against the limit too
     try {
       const res = await this.transport!.invoke({
         tier, system: SYSTEM_PROMPT, prefix, tail,
         tool: { name: TOOL_NAME, description: 'Emit the test cases.', schema: TOOL_SCHEMA },
-        maxTokens: this.config.maxOutputTokens,
+        maxTokens,
+        timeoutMs: Math.min(this.config.callTimeoutMs, deadline === undefined ? Infinity : deadline - Date.now()),
         apiKey: tier.provider === 'bedrock' ? undefined : keys[tier.provider as ExternalProvider],
       });
-      tr.calls++;
       tr.inputTokens += res.usage.inputTokens; tr.outputTokens += res.usage.outputTokens;
       tr.cacheReadTokens += res.usage.cacheReadTokens; tr.cacheWriteTokens += res.usage.cacheWriteTokens;
       if (tier.rate) {
@@ -310,7 +336,7 @@ export class AiService {
 
   private newReport(goal: string | undefined, tiers: AiTier[]): AiReport {
     return {
-      used: false, goal, testsAdded: 0, addedByScope: { inRegion: 0, eu: 0, external: 0 }, aiTests: [], rejected: [], dropped: [],
+      used: false, goal, testsAdded: 0, addedByScope: { inRegion: 0, eu: 0, external: 0 }, aiTests: [], rejected: [],
       cacheHits: 0, estCostUsd: 0, budgetUsd: this.config.budgetUsd, budgetReached: false,
       tiers: tiers.map((t) => ({
         id: t.id, scope: t.scope, calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,

@@ -48,6 +48,9 @@ export interface InvButton {
   testId: string | null;
 }
 
+/** Visible or hidden text on the page (messages, list items, paragraphs). Used by the AI catalog. */
+export interface InvText { tag: string; text: string; id: string | null; testId: string | null; role: string | null; hidden: boolean; }
+
 export interface PageInventory {
   origin: string;
   finalUrl: string;
@@ -58,6 +61,8 @@ export interface PageInventory {
   headings: InvHeading[];
   links: InvLink[];
   forms: InvForm[];
+  looseFields: InvField[];       // inputs that are not inside a <form>
+  texts: InvText[];
   buttons: InvButton[];         // buttons outside forms or non-submit buttons
   imageCount: number;
   imagesMissingAlt: number;
@@ -108,13 +113,11 @@ function scanInPage(origin: string): Omit<PageInventory, 'origin' | 'finalUrl' |
     id: e.id || null, name: e.getAttribute('name'), testId: tid(e),
   });
 
-  const forms = Array.from(doc.querySelectorAll('form')).map((f: any, index: number) => {
-    const fields = Array.from(f.querySelectorAll('input, textarea, select'))
-      .filter((e: any) => {
-        const t = (e.getAttribute('type') || '').toLowerCase();
-        return !['hidden', 'submit', 'button', 'image', 'reset'].includes(t) && !e.disabled && !e.readOnly;
-      })
-      .map((e: any) => {
+  const usable = (e: any) => {
+    const t = (e.getAttribute('type') || '').toLowerCase();
+    return !['hidden', 'submit', 'button', 'image', 'reset'].includes(t) && !e.disabled && !e.readOnly;
+  };
+  const fieldOf = (e: any) => {
         const tag = e.tagName.toLowerCase();
         const type = tag === 'select' ? 'select' : tag === 'textarea' ? 'textarea' : (e.getAttribute('type') || 'text').toLowerCase();
         return {
@@ -129,7 +132,10 @@ function scanInPage(origin: string): Omit<PageInventory, 'origin' | 'finalUrl' |
             : [],
           autocomplete: e.getAttribute('autocomplete'),
         };
-      });
+      };
+
+  const forms = Array.from(doc.querySelectorAll('form')).map((f: any, index: number) => {
+    const fields = Array.from(f.querySelectorAll('input, textarea, select')).filter(usable).map(fieldOf);
     const submitEl: any = f.querySelector('button[type=submit], input[type=submit], button:not([type])');
     return {
       index, id: f.id || null, testId: tid(f), action: f.getAttribute('action'),
@@ -143,12 +149,29 @@ function scanInPage(origin: string): Omit<PageInventory, 'origin' | 'finalUrl' |
     .map(btnOf)
     .filter((b: any) => b.text.length > 0);
 
+  const looseFields = Array.from(doc.querySelectorAll('input, textarea, select'))
+    .filter((e: any) => !e.closest('form') && usable(e))
+    .slice(0, 20)
+    .map(fieldOf);
+
+  const texts = Array.from(doc.querySelectorAll('p, li, td, dt, dd, label + span, [role=alert], [role=status], [aria-live], div[id], span[id], div[data-testid], span[data-testid]'))
+    .filter((e: any) => !e.closest('nav, a, button, label, script, style, select')
+      && !e.querySelector('p, li, div, form, table, ul, ol, input, select, textarea, button'))
+    .map((e: any) => ({
+      tag: e.tagName.toLowerCase(), text: clean(e.textContent), id: e.id || null, testId: tid(e),
+      role: e.getAttribute('role'), hidden: !visible(e) || (globalThis as any).getComputedStyle(e).visibility === 'hidden',
+    }))
+    .filter((t: any) => t.text.length > 1 && t.text.length < 200)
+    // hidden messages first: they are what tests need to assert after an action
+    .sort((x: any, y: any) => Number(y.hidden) - Number(x.hidden))
+    .slice(0, 30);
+
   const imgs = Array.from(doc.querySelectorAll('img'));
   return {
     title: clean(doc.title),
     lang: doc.documentElement.getAttribute('lang'),
     hasViewportMeta: !!doc.querySelector('meta[name="viewport"]'),
-    headings, links, forms, buttons,
+    headings, links, forms, looseFields, texts, buttons,
     imageCount: imgs.length,
     imagesMissingAlt: imgs.filter((i: any) => !i.hasAttribute('alt')).length,
     h1Count: headings.filter((h: any) => h.level === 1).length,

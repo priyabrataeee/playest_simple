@@ -130,7 +130,7 @@ Watch the results tree light up. Each step goes `pending → running → passed`
 
 Add a fourth step: **Assert visible** with selector `#does-not-exist`.
 
-Click **▶ Run Suite** again. This step fails at the 10-second timeout. The step badge goes red, the detail modal shows the Playwright error, and there's an embedded failure screenshot. The following steps in this test case (there are none here) would be marked skipped.
+Click **▶ Run Suite** again. This step fails at the 10-second timeout. The step badge goes red, the detail modal shows the Playwright error, and there's an embedded failure screenshot. Any following steps in this test case would still run.
 
 ### Step 5 — Export the suite
 
@@ -182,7 +182,7 @@ Full type list:
 
 ### Rules the executor enforces
 
-- **Fail-stop within a test.** When a step fails, the rest of *that* test case are marked `skipped`. Other test cases still run.
+- **A failed step does not stop the test.** The remaining steps still run, so you see everything that works and what does not; the test is marked failed. Later steps may fail only because an earlier one did, so read failures from the top.
 - **Fresh browser context per test.** Cookies, localStorage, sessionStorage from one test never leak into another. (Unless you opt into `setupMode: 'once'` — see §7.)
 - **Per-step timeout: 10 s by default.** Override at suite level via `timeoutMs`, or per-run in the overrides panel.
 - **Failure screenshots.** Every failed step embeds a base64 PNG in its result. It's in the detail modal and in the HTML report.

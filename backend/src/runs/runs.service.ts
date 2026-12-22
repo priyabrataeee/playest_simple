@@ -502,9 +502,10 @@ export class RunsService implements OnModuleInit, OnModuleDestroy {
     let currentPage = page;
     const pageStack: Page[] = [];
 
-    const runList = async (steps: TestStep[], allowSkipRest: boolean): Promise<void> => {
+    const runList = async (steps: TestStep[]): Promise<void> => {
       for (const step of steps) {
-        if (rec.stopRequested || (testFailed && allowSkipRest)) {
+        // A failed step does not end the test: every step runs, so you see what works and what does not.
+        if (rec.stopRequested) {
           totals.skipped++;
           this.emit<StepResult>(rec, 'step-result', { testId: test.id, stepId: step.id, status: 'skipped', durationMs: 0, step, testName: test.name, attempt });
           continue;
@@ -531,9 +532,9 @@ export class RunsService implements OnModuleInit, OnModuleDestroy {
       }
     };
 
-    await runList(orderedSteps, true);
-    // afterEach runs regardless of test outcome (but not if we're stopped)
-    await runList(afterSteps, false);
+    await runList(orderedSteps);
+    // afterEach runs after the test steps (but not if we're stopped)
+    await runList(afterSteps);
 
     // Persist trace on failure or always.
     let tracePath: string | undefined;

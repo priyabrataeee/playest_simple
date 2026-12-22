@@ -73,6 +73,10 @@ export interface AiConfig {
   rates: Record<string, [number, number]>;
   maxOutputTokens: number;
   maxTestsPerCall: number;
+  /** The whole generation must finish within this, so the browser's request does not give up. */
+  timeLimitMs: number;
+  /** Longest wait for one model reply. */
+  callTimeoutMs: number;
 }
 
 export const DEFAULT_TIERS = [
@@ -117,7 +121,7 @@ export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiConfig {
   const enabled = env.PLAYTEST_AI !== '0';
   const region = env.PLAYTEST_AI_REGION || env.AWS_REGION || 'eu-west-2';
   if (!enabled) {
-    return { enabled: false, region, tiers: [], allowEuFallback: false, allowExternal: false, maxCalls: 0, budgetUsd: 0, rates: {}, maxOutputTokens: 0, maxTestsPerCall: 0 };
+    return { enabled: false, region, tiers: [], allowEuFallback: false, allowExternal: false, maxCalls: 0, budgetUsd: 0, rates: {}, maxOutputTokens: 0, maxTestsPerCall: 0, timeLimitMs: 0, callTimeoutMs: 0 };
   }
   let rates = { ...DEFAULT_RATES };
   if (env.PLAYTEST_AI_RATES) {
@@ -141,6 +145,8 @@ export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiConfig {
     rates,
     maxOutputTokens: Math.max(256, num(env.PLAYTEST_AI_MAX_OUTPUT_TOKENS, 4096)),
     maxTestsPerCall: Math.max(1, num(env.PLAYTEST_AI_MAX_TESTS, 6)),
+    timeLimitMs: Math.min(280, Math.max(30, num(env.PLAYTEST_AI_TIME_LIMIT_SEC, 270))) * 1000,
+    callTimeoutMs: Math.max(10, num(env.PLAYTEST_AI_CALL_TIMEOUT_SEC, 90)) * 1000,
   };
 }
 

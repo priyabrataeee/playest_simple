@@ -11,7 +11,7 @@ export interface ModelInfo {
 }
 
 type FetchFn = (url: string, init: any) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
-const NOT_CHAT = /embed|rerank|whisper|tts|imagen|veo|moderation|speech|transcri/i;
+const NOT_CHAT = /embed|rerank|whisper|tts|imagen|veo|moderation|speech|transcri|guard|safety|reward/i;
 const MAX_MODELS = 600;
 
 /**
